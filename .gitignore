@@ -7,6 +7,7 @@ __pycache__/
 # Project folders
 dataset/
 expose-3.8/
+expose-3.11/
 OUTPUT_FOLDER/
 processed_videos/
 processed_test_videos/
