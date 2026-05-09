@@ -630,7 +630,7 @@ def batch_predict(model_path: str, params_dir: str, model_type: str = 'lstm',
             correct = "✓" if predicted_label == true_label.lower() else "✗"
             status = f" [{correct}]"
         
-        print(f"{result['video_name']:<30} → {result['prediction']:<15} "
+        print(f"{result['video_name']:<30} -> {result['prediction']:<15} "
               f"({result['confidence']:.1f}%){status}")
     print("-"*70)
     
@@ -714,10 +714,10 @@ def batch_predict_videos(model_path: str, video_dir: str, model_type: str = 'lst
         status = ""
         if true_label:
             predicted_label = 'fake' if result['predicted_class'] == 1 else 'real'
-            correct = "✓" if predicted_label == true_label.lower() else "✗"
+            correct = "Correct" if predicted_label == true_label.lower() else "False"
             status = f" [{correct}]"
         
-        print(f"{result['video_name']:<30} → {result['prediction']:<15} "
+        print(f"{result['video_name']:<30} -> {result['prediction']:<15} "
               f"({result['confidence']:.1f}%){status}")
     print("-"*70)
     

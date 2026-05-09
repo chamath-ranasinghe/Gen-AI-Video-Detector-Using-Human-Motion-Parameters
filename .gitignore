@@ -17,7 +17,11 @@ data/models/smplx/
 data/network_weights/
 data/checkpoints/model.ckpt
 explainability
-
+detector_output/
+test_parallel/
+**/results.json
+model_architecture/
+extract_logits_motion.py
 
 # OS
 .DS_Store
