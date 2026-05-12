@@ -8,6 +8,7 @@ based on SMPL-X body model parameters and visual features
 
 import os
 import os.path as osp
+import math
 import numpy as np
 import argparse
 from tqdm import tqdm
@@ -17,6 +18,7 @@ import json
 import torch
 import torch.nn as nn
 import torch.optim as optim
+from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
 from torch.utils.data import Dataset, DataLoader
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import accuracy_score, precision_recall_fscore_support, roc_auc_score
@@ -92,39 +94,67 @@ class VideoParameterDataset(Dataset):
 
     def __getitem__(self, idx):
         frame_features = self._cache[idx].copy()  # copy so jitter doesn't mutate cache
+        num_frames = self._num_frames[idx]
 
         # Data augmentation (temporal jittering)
         if self.augment and np.random.random() > 0.5:
-            frame_features = self._temporal_jitter(frame_features)
+            frame_features, num_frames = self._temporal_jitter(frame_features, num_frames)
 
         return {
             'features': torch.from_numpy(frame_features),
             'label': torch.LongTensor([self.labels[idx]])[0],
-            'num_frames': self._num_frames[idx],
+            'num_frames': num_frames,
         }
     
     def _extract_features(self, frame_param: dict) -> np.ndarray:
         """Extract relevant features from frame parameters"""
         return extract_features(frame_param)
     
-    def _temporal_jitter(self, features: np.ndarray) -> np.ndarray:
-        """Apply temporal jittering for augmentation"""
-        shift = np.random.randint(-5, 6)
-        if shift > 0:
-            features = np.concatenate([
-                features[shift:],
-                np.zeros((shift, features.shape[1]), dtype=np.float32)
-            ])
-        elif shift < 0:
-            features = np.concatenate([
-                np.zeros((-shift, features.shape[1]), dtype=np.float32),
-                features[:shift]
-            ])
-        return features
+    def _temporal_jitter(
+        self, features: np.ndarray, num_frames: int
+    ) -> Tuple[np.ndarray, int]:
+        """Drop up to 5 frames from the start of the valid span.
+
+        This keeps the valid content as a single contiguous prefix so
+        padding masks built from num_frames remain correct.
+        """
+        max_shift = min(5, num_frames - 1)
+        if max_shift <= 0:
+            return features, num_frames
+        shift = np.random.randint(0, max_shift + 1)
+        if shift == 0:
+            return features, num_frames
+        new_num = num_frames - shift
+        out = features.copy()
+        out[:new_num] = features[shift:num_frames]
+        out[new_num:] = 0.0
+        return out, new_num
+
+
+def _make_padding_mask(
+    lengths, seq_len: int, device: torch.device
+) -> torch.BoolTensor:
+    """Return (batch, seq_len) BoolTensor — True where the frame is padding."""
+    if isinstance(lengths, torch.Tensor):
+        lengths = lengths.clone().detach().long()
+    else:
+        lengths = torch.tensor(lengths, dtype=torch.long)
+    lengths = lengths.to(device)
+    idx = torch.arange(seq_len, device=device).unsqueeze(0)  # (1, seq_len)
+    return idx >= lengths.unsqueeze(1)                        # (batch, seq_len)
+
+
+def _to_lengths_cpu(lengths, seq_len: int) -> torch.Tensor:
+    """Coerce lengths (list or tensor) to a clamped CPU LongTensor for packing."""
+    if isinstance(lengths, torch.Tensor):
+        t = lengths.clone().detach().long().cpu()
+    else:
+        t = torch.tensor(lengths, dtype=torch.long)
+    return torch.clamp(t, min=1, max=seq_len)
 
 
 class DeepfakeDetectorLSTM(nn.Module):
-    """LSTM-based detector for temporal sequence analysis"""
+    """LSTM-based detector with pack_padded_sequence and masked attention."""
 
     def __init__(self, input_dim: int, hidden_dim: int = 256,
                  num_layers: int = 2, dropout: float = 0.3):
@@ -150,11 +180,11 @@ class DeepfakeDetectorLSTM(nn.Module):
             bidirectional=True
         )
 
-        self.attention = nn.Sequential(
+        # Attention scoring — Softmax applied manually so we can mask padding.
+        self.attn_proj = nn.Sequential(
             nn.Linear(hidden_dim * 2, 128),
             nn.Tanh(),
             nn.Linear(128, 1),
-            nn.Softmax(dim=1)
         )
 
         self.classifier = nn.Sequential(
@@ -167,24 +197,105 @@ class DeepfakeDetectorLSTM(nn.Module):
             nn.Linear(64, 2)
         )
 
+    def _attend(self, lstm_out: torch.Tensor, lengths=None) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Compute masked attention weights and context vector.
+
+        Returns:
+            attended: (batch, hidden*2) context vector
+            attn_weights: (batch, seq_len) normalised weights (for visualisation)
+        """
+        scores = self.attn_proj(lstm_out).squeeze(-1)  # (batch, seq_len)
+        if lengths is not None:
+            pad_mask = _make_padding_mask(lengths, lstm_out.size(1), lstm_out.device)
+            scores = scores.masked_fill(pad_mask, float('-inf'))
+        attn_weights = torch.softmax(scores, dim=1)
+        # Guard against all-padding edge case (produces NaN from -inf softmax).
+        # nan_to_num is PyTorch >= 1.8; use where() for 1.6 compatibility.
+        attn_weights = torch.where(
+            torch.isnan(attn_weights),
+            torch.zeros_like(attn_weights),
+            attn_weights,
+        )
+        attended = torch.sum(lstm_out * attn_weights.unsqueeze(-1), dim=1)
+        return attended, attn_weights
+
     def forward(self, x, lengths=None):
         # x: (batch, seq_len, input_dim)
-        x = self.input_proj(x)          # → (batch, seq_len, lstm_input_dim)
-        self.lstm.flatten_parameters()  # keep weights contiguous for cuDNN
-        lstm_out, _ = self.lstm(x)
-        
-        # Apply attention mechanism
-        attn_weights = self.attention(lstm_out)
-        attended = torch.sum(lstm_out * attn_weights, dim=1)
-        
-        # Classify
+        x = self.input_proj(x)           # → (batch, seq_len, lstm_input_dim)
+        self.lstm.flatten_parameters()   # keep weights contiguous for cuDNN
+
+        if lengths is not None:
+            packed = pack_padded_sequence(
+                x, _to_lengths_cpu(lengths, x.size(1)),
+                batch_first=True, enforce_sorted=False
+            )
+            packed_out, _ = self.lstm(packed)
+            lstm_out, _ = pad_packed_sequence(
+                packed_out, batch_first=True, total_length=x.size(1)
+            )
+        else:
+            lstm_out, _ = self.lstm(x)
+
+        attended, _ = self._attend(lstm_out, lengths)
+        return self.classifier(attended)
+
+    def forward_with_attention(
+        self, x, lengths=None
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Same as forward but also returns attention weights (batch, seq_len).
+
+        Used by LSTMAttentionVisualizer so visualisation exactly mirrors training.
+        """
+        x = self.input_proj(x)
+        self.lstm.flatten_parameters()
+
+        if lengths is not None:
+            packed = pack_padded_sequence(
+                x, _to_lengths_cpu(lengths, x.size(1)),
+                batch_first=True, enforce_sorted=False
+            )
+            packed_out, _ = self.lstm(packed)
+            lstm_out, _ = pad_packed_sequence(
+                packed_out, batch_first=True, total_length=x.size(1)
+            )
+        else:
+            lstm_out, _ = self.lstm(x)
+
+        attended, attn_weights = self._attend(lstm_out, lengths)
         logits = self.classifier(attended)
-        return logits
+        return logits, attn_weights
+
+
+class SinusoidalPositionalEncoding(nn.Module):
+    """Sinusoidal positional encoding (Vaswani et al., 2017).
+
+    Adds fixed sin/cos encodings to a (batch, seq_len, d_model) tensor.
+    No learnable parameters — safe to load into any checkpoint.
+    """
+
+    def __init__(self, d_model: int, max_len: int = 200, dropout: float = 0.0):
+        super().__init__()
+        self.dropout = nn.Dropout(p=dropout)
+
+        pe = torch.zeros(max_len, d_model)
+        position = torch.arange(0, max_len, dtype=torch.float).unsqueeze(1)
+        div_term = torch.exp(
+            torch.arange(0, d_model, 2).float() * (-math.log(10000.0) / d_model)
+        )
+        pe[:, 0::2] = torch.sin(position * div_term)
+        pe[:, 1::2] = torch.cos(position * div_term)
+        pe = pe.unsqueeze(0)  # (1, max_len, d_model)
+        self.register_buffer('pe', pe)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x: (batch, seq_len, d_model)
+        x = x + self.pe[:, :x.size(1), :]
+        return self.dropout(x)
 
 
 class DeepfakeDetectorTransformer(nn.Module):
-    """Transformer-based detector"""
-    
+    """Transformer-based detector with sinusoidal PE, padding masks, and masked pooling."""
+
     def __init__(self, input_dim: int, d_model: int = 256,
                  nhead: int = 8, num_layers: int = 4, dropout: float = 0.3):
         super().__init__()
@@ -195,7 +306,8 @@ class DeepfakeDetectorTransformer(nn.Module):
             )
 
         self.embedding = nn.Linear(input_dim, d_model)
-        
+        self.pos_encoder = SinusoidalPositionalEncoding(d_model, max_len=200)
+
         encoder_layer = nn.TransformerEncoderLayer(
             d_model=d_model,
             nhead=nhead,
@@ -203,25 +315,36 @@ class DeepfakeDetectorTransformer(nn.Module):
             dropout=dropout
         )
         self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
-        
+
         self.classifier = nn.Sequential(
             nn.Linear(d_model, 128),
             nn.ReLU(),
             nn.Dropout(dropout),
             nn.Linear(128, 2)
         )
-    
+
     def forward(self, x, lengths=None):
-        # x: (batch, seq_len, features)
-        # Transpose to (seq_len, batch, features) for PyTorch Transformer
-        x = self.embedding(x)
-        x = x.transpose(0, 1)  # (seq_len, batch, d_model)
-        x = self.transformer(x)
-        x = x.transpose(0, 1)  # Back to (batch, seq_len, d_model)
-        # Global average pooling
-        x = torch.mean(x, dim=1)
-        logits = self.classifier(x)
-        return logits
+        # x: (batch, seq_len, input_dim)
+        x = self.embedding(x)     # (batch, seq_len, d_model)
+        x = self.pos_encoder(x)   # adds sinusoidal position signal
+
+        src_key_padding_mask = None
+        if lengths is not None:
+            # (batch, seq_len) — True marks positions to ignore
+            src_key_padding_mask = _make_padding_mask(lengths, x.size(1), x.device)
+
+        x = x.transpose(0, 1)   # (seq_len, batch, d_model)  — PyTorch convention
+        x = self.transformer(x, src_key_padding_mask=src_key_padding_mask)
+        x = x.transpose(0, 1)   # (batch, seq_len, d_model)
+
+        # Masked mean pooling: average only over valid (non-padding) frames
+        if src_key_padding_mask is not None:
+            valid = (~src_key_padding_mask).unsqueeze(-1).float()  # (batch, seq_len, 1)
+            x = (x * valid).sum(dim=1) / valid.sum(dim=1).clamp(min=1.0)
+        else:
+            x = x.mean(dim=1)
+
+        return self.classifier(x)
 
 
 def train_epoch(model: nn.Module, dataloader: DataLoader,

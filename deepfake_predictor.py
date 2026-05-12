@@ -325,18 +325,18 @@ class VideoPredictor:
 
         # Convert to tensor and add batch dimension
         features_tensor = torch.FloatTensor(frame_features).unsqueeze(0).to(self.device)
-        
+
         # Predict
         with torch.no_grad():
-            outputs = self.model(features_tensor)
+            outputs = self.model(features_tensor, lengths=[num_actual_frames])
             probs = F.softmax(outputs, dim=1)
             predicted_class = torch.argmax(outputs, dim=1).item()
             confidence = probs[0, predicted_class].item()
-        
+
         # Get probabilities for both classes
         prob_real = probs[0, 0].item()
         prob_fake = probs[0, 1].item()
-        
+
         return {
             'prediction': 'AI-Generated' if predicted_class == 1 else 'Real',
             'predicted_class': predicted_class,
@@ -345,7 +345,7 @@ class VideoPredictor:
             'prob_fake': prob_fake * 100,
             'num_frames_analyzed': num_actual_frames
         }
-    
+
     def predict_from_video(self, video_path: str, frame_rate: int = 5,
                           max_frames: int = 100, cleanup: bool = True) -> Dict:
         """
@@ -421,10 +421,10 @@ class VideoPredictor:
                 frame_features = np.vstack([frame_features, padding])
 
             features_tensor = torch.FloatTensor(frame_features).unsqueeze(0).to(self.device)
-            
+
             # Predict
             with torch.no_grad():
-                outputs = self.model(features_tensor)
+                outputs = self.model(features_tensor, lengths=[num_actual_frames])
                 probs = F.softmax(outputs, dim=1)
                 predicted_class = torch.argmax(outputs, dim=1).item()
                 confidence = probs[0, predicted_class].item()

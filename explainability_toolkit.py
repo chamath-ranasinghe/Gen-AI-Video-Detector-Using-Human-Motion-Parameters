@@ -388,28 +388,23 @@ class LSTMAttentionVisualizer:
         dataset = VideoParameterDataset([video_params_path], [0], max_frames=100)
         sample = dataset[0]
         
+        num_frames = sample['num_frames']
         features = sample['features'].unsqueeze(0).to(self.device)  # [1, 100, feature_dim]
-        
+
         with torch.no_grad():
-            # Forward pass
-            lstm_out, _ = self.model.lstm(features)
-            
-            # Get attention weights
-            attention_weights = self.model.attention(lstm_out)  # [1, 100, 1]
-            
-            # Get prediction
-            attended = torch.sum(lstm_out * attention_weights, dim=1)
-            logits = self.model.classifier(attended)
+            logits, attn_weights = self.model.forward_with_attention(
+                features, lengths=[num_frames]
+            )
             probs = F.softmax(logits, dim=1)
             prediction = torch.argmax(logits, dim=1).item()
-        
+
         return {
-            'attention_weights': attention_weights[0].squeeze().cpu().numpy(),  # [100]
+            'attention_weights': attn_weights[0].cpu().numpy(),  # [100]
             'prediction': prediction,
             'confidence': probs[0, prediction].item(),
             'prob_real': probs[0, 0].item(),
             'prob_fake': probs[0, 1].item(),
-            'num_frames': sample['num_frames']
+            'num_frames': num_frames
         }
     
     def visualize(self, video_params_path, output_path='lstm_attention.png'):
@@ -491,61 +486,51 @@ class TransformerAttentionVisualizer:
         dataset = VideoParameterDataset([video_params_path], [0], max_frames=100)
         sample = dataset[0]
         
+        num_frames = sample['num_frames']
         features = sample['features'].unsqueeze(0).to(self.device)  # [1, 100, feature_dim]
-        
-        # Store attention weights
+
         attention_weights = []
-        
-        def get_attention_hook(module, input, output):
-            # Capture attention weights during forward pass
-            if hasattr(module, 'attn_weights'):
-                attention_weights.append(module.attn_weights)
-        
-        # Register hooks on each transformer layer
-        hooks = []
-        for layer in self.model.transformer.layers:
-            hook = layer.self_attn.register_forward_hook(get_attention_hook)
-            hooks.append(hook)
-        
+
         with torch.no_grad():
-            # Embed
+            # Mirror the model's forward: embed then add positional encoding
             x = self.model.embedding(features)
+            x = self.model.pos_encoder(x)
+
+            # Build padding mask consistent with training
+            from deepfake_detector import _make_padding_mask
+            pad_mask = _make_padding_mask([num_frames], x.size(1), x.device)
+
             x = x.transpose(0, 1)  # [seq, batch, dim]
-            
-            # Forward through transformer (attention captured by hooks)
+
             for layer in self.model.transformer.layers:
-                # Manual forward to capture attention
                 attn_output, attn_weights_layer = layer.self_attn(
-                    x, x, x, 
+                    x, x, x,
+                    key_padding_mask=pad_mask,
                     need_weights=True
                 )
                 attention_weights.append(attn_weights_layer)
-                
-                # Complete the layer forward
                 x = layer.norm1(x + layer.dropout1(attn_output))
                 x2 = layer.linear2(layer.dropout(layer.activation(layer.linear1(x))))
                 x = layer.norm2(x + layer.dropout2(x2))
-            
-            x = x.transpose(0, 1)  # Back to [batch, seq, dim]
-            
-            # Classify
-            x = torch.mean(x, dim=1)
-            logits = self.model.classifier(x)
+
+            x = x.transpose(0, 1)  # [batch, seq, dim]
+
+            # Masked mean pooling — mirrors model forward
+            valid = (~pad_mask).unsqueeze(-1).float()
+            pooled = (x * valid).sum(dim=1) / valid.sum(dim=1).clamp(min=1.0)
+
+            logits = self.model.classifier(pooled)
             probs = F.softmax(logits, dim=1)
             prediction = torch.argmax(logits, dim=1).item()
-        
-        # Remove hooks
-        for hook in hooks:
-            hook.remove()
-        
+
         return {
             'attention_weights': [a.cpu().numpy() for a in attention_weights],
-            # Each: [batch, num_heads, seq, seq] = [1, 8, 100, 100]
+            # Each: [batch, seq, seq] (averaged over heads by default)
             'prediction': prediction,
             'confidence': probs[0, prediction].item(),
             'prob_real': probs[0, 0].item(),
             'prob_fake': probs[0, 1].item(),
-            'num_frames': sample['num_frames']
+            'num_frames': num_frames
         }
     
     def visualize_layer(self, attention_matrix, layer_idx, output_path):
