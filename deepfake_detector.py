@@ -11,7 +11,7 @@ import os.path as osp
 import numpy as np
 import argparse
 from tqdm import tqdm
-from typing import List, Tuple, Dict
+from typing import List, Optional, Tuple, Dict
 import json
 
 import torch
@@ -21,137 +21,142 @@ from torch.utils.data import Dataset, DataLoader
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import accuracy_score, precision_recall_fscore_support, roc_auc_score
 import matplotlib.pyplot as plt
+from feature_utils import extract_features, FEATURE_DIM, compute_normalization_stats
 
 
 class VideoParameterDataset(Dataset):
     """Dataset for video SMPL-X parameters"""
     
-    def __init__(self, param_files: List[str], labels: List[int], 
-                 max_frames: int = 100, augment: bool = False):
+    def __init__(self, param_files: List[str], labels: List[int],
+                 max_frames: int = 100, augment: bool = False,
+                 norm_mean: Optional[np.ndarray] = None,
+                 norm_std: Optional[np.ndarray] = None):
         """
         Args:
             param_files: List of paths to .npz files containing frame parameters
             labels: List of labels (0=real, 1=AI-generated)
             max_frames: Maximum number of frames to use per video
             augment: Whether to apply data augmentation
+            norm_mean: Per-feature mean array of shape (FEATURE_DIM,) computed
+                       from the training split; if None no normalization is applied
+            norm_std:  Per-feature std array of shape (FEATURE_DIM,); must be
+                       provided together with norm_mean
         """
         self.param_files = param_files
         self.labels = labels
         self.max_frames = max_frames
         self.augment = augment
-        
+        self.norm_mean = norm_mean
+        self.norm_std = norm_std
+
+        # Pre-process every file once and cache the result.
+        # Total RAM: ~717 files × 100 frames × 500 dims × 4 B ≈ 143 MB.
+        # This eliminates np.load() disk I/O on every __getitem__ call.
+        self._cache: List[np.ndarray] = []   # (max_frames, FEATURE_DIM) per video
+        self._num_frames: List[int] = []     # actual (unpadded) frame count per video
+        self._build_cache()
+
+    def _build_cache(self):
+        for path in tqdm(self.param_files, desc="Caching dataset", leave=False):
+            data = np.load(path, allow_pickle=True)
+            params = data['params']
+
+            frame_features = []
+            for frame_param in params[:self.max_frames]:
+                frame_features.append(self._extract_features(frame_param))
+
+            if len(frame_features) == 0:
+                raise RuntimeError(
+                    f"No usable frames extracted from '{path}'. "
+                    f"The file contains {len(params)} parameter entries but none "
+                    f"produced features. Remove or repair this file before training."
+                )
+
+            num_real = len(frame_features)
+            arr = np.stack(frame_features)  # (num_real, FEATURE_DIM)
+
+            if self.norm_mean is not None:
+                arr = (arr - self.norm_mean) / self.norm_std
+
+            if num_real < self.max_frames:
+                padding = np.zeros(
+                    (self.max_frames - num_real, FEATURE_DIM), dtype=np.float32
+                )
+                arr = np.vstack([arr, padding])
+
+            self._cache.append(arr.astype(np.float32))
+            self._num_frames.append(num_real)
+
     def __len__(self):
         return len(self.param_files)
-    
+
     def __getitem__(self, idx):
-        # Load parameters
-        data = np.load(self.param_files[idx], allow_pickle=True)
-        params = data['params']
-        
-        # Extract features from each frame
-        frame_features = []
-        for frame_param in params[:self.max_frames]:
-            features = self._extract_features(frame_param)
-            frame_features.append(features)
-        
-        # Pad or truncate to max_frames
-        if len(frame_features) < self.max_frames:
-            # Pad with zeros
-            padding = [np.zeros_like(frame_features[0])] * (self.max_frames - len(frame_features))
-            frame_features.extend(padding)
-        
-        frame_features = np.stack(frame_features[:self.max_frames])
-        
+        frame_features = self._cache[idx].copy()  # copy so jitter doesn't mutate cache
+
         # Data augmentation (temporal jittering)
         if self.augment and np.random.random() > 0.5:
             frame_features = self._temporal_jitter(frame_features)
-        
+
         return {
-            'features': torch.FloatTensor(frame_features),
+            'features': torch.from_numpy(frame_features),
             'label': torch.LongTensor([self.labels[idx]])[0],
-            'num_frames': min(len(params), self.max_frames)
+            'num_frames': self._num_frames[idx],
         }
     
     def _extract_features(self, frame_param: dict) -> np.ndarray:
         """Extract relevant features from frame parameters"""
-        features = []
-        
-        # Helper function to safely add features
-        def add_feature(value, max_len=None):
-            if np.isscalar(value):
-                features.append(float(value))
-            else:
-                value_flat = np.array(value).flatten()
-                if max_len is not None:
-                    value_flat = value_flat[:max_len]
-                features.extend([float(v) for v in value_flat])
-        
-        # Camera parameters
-        if 'camera_scale' in frame_param:
-            add_feature(frame_param['camera_scale'])
-        if 'camera_translation' in frame_param:
-            add_feature(frame_param['camera_translation'])
-        
-        # Body pose parameters (typically 63 or 69 dimensions)
-        if 'body_pose' in frame_param:
-            add_feature(frame_param['body_pose'])
-        
-        # Global orientation (3 dimensions)
-        if 'global_orient' in frame_param:
-            add_feature(frame_param['global_orient'])
-        
-        # Shape parameters (typically 10 dimensions)
-        if 'betas' in frame_param:
-            add_feature(frame_param['betas'])
-        
-        # Hand pose parameters (limit to 15 each to avoid huge feature vectors)
-        if 'left_hand_pose' in frame_param:
-            add_feature(frame_param['left_hand_pose'], max_len=15)
-        if 'right_hand_pose' in frame_param:
-            add_feature(frame_param['right_hand_pose'], max_len=15)
-        
-        # Jaw pose and expression
-        if 'jaw_pose' in frame_param:
-            add_feature(frame_param['jaw_pose'])
-        if 'expression' in frame_param:
-            add_feature(frame_param['expression'], max_len=10)
-        
-        return np.array(features, dtype=np.float32)
+        return extract_features(frame_param)
     
     def _temporal_jitter(self, features: np.ndarray) -> np.ndarray:
         """Apply temporal jittering for augmentation"""
-        # Randomly shift temporal sequence
         shift = np.random.randint(-5, 6)
         if shift > 0:
-            features = np.concatenate([features[shift:], np.zeros((shift, features.shape[1]))])
+            features = np.concatenate([
+                features[shift:],
+                np.zeros((shift, features.shape[1]), dtype=np.float32)
+            ])
         elif shift < 0:
-            features = np.concatenate([np.zeros((-shift, features.shape[1])), features[:shift]])
+            features = np.concatenate([
+                np.zeros((-shift, features.shape[1]), dtype=np.float32),
+                features[:shift]
+            ])
         return features
 
 
 class DeepfakeDetectorLSTM(nn.Module):
     """LSTM-based detector for temporal sequence analysis"""
-    
-    def __init__(self, input_dim: int, hidden_dim: int = 256, 
+
+    def __init__(self, input_dim: int, hidden_dim: int = 256,
                  num_layers: int = 2, dropout: float = 0.3):
         super().__init__()
-        
+
+        # cuDNN 7.6 (PyTorch 1.6+cu101) requires bidirectional LSTM input size
+        # to be a multiple of 8.  Project to the next multiple of 8 if needed.
+        lstm_input_dim = ((input_dim + 7) // 8) * 8
+        self.input_proj = (
+            nn.Linear(input_dim, lstm_input_dim, bias=False)
+            if lstm_input_dim != input_dim else nn.Identity()
+        )
+        if lstm_input_dim != input_dim:
+            print(f"[LSTM] input projection: {input_dim} → {lstm_input_dim} "
+                  f"(cuDNN alignment fix)")
+
         self.lstm = nn.LSTM(
-            input_dim, 
-            hidden_dim, 
+            lstm_input_dim,
+            hidden_dim,
             num_layers=num_layers,
             batch_first=True,
             dropout=dropout if num_layers > 1 else 0,
             bidirectional=True
         )
-        
+
         self.attention = nn.Sequential(
             nn.Linear(hidden_dim * 2, 128),
             nn.Tanh(),
             nn.Linear(128, 1),
             nn.Softmax(dim=1)
         )
-        
+
         self.classifier = nn.Sequential(
             nn.Linear(hidden_dim * 2, 128),
             nn.ReLU(),
@@ -159,11 +164,13 @@ class DeepfakeDetectorLSTM(nn.Module):
             nn.Linear(128, 64),
             nn.ReLU(),
             nn.Dropout(dropout),
-            nn.Linear(64, 2)  # Binary classification
+            nn.Linear(64, 2)
         )
-    
+
     def forward(self, x, lengths=None):
-        # x: (batch, seq_len, features)
+        # x: (batch, seq_len, input_dim)
+        x = self.input_proj(x)          # → (batch, seq_len, lstm_input_dim)
+        self.lstm.flatten_parameters()  # keep weights contiguous for cuDNN
         lstm_out, _ = self.lstm(x)
         
         # Apply attention mechanism
@@ -178,10 +185,15 @@ class DeepfakeDetectorLSTM(nn.Module):
 class DeepfakeDetectorTransformer(nn.Module):
     """Transformer-based detector"""
     
-    def __init__(self, input_dim: int, d_model: int = 256, 
+    def __init__(self, input_dim: int, d_model: int = 256,
                  nhead: int = 8, num_layers: int = 4, dropout: float = 0.3):
         super().__init__()
-        
+        if d_model % nhead != 0:
+            raise ValueError(
+                f"d_model ({d_model}) must be divisible by nhead ({nhead}). "
+                f"Use --hidden-dim that is a multiple of {nhead}."
+            )
+
         self.embedding = nn.Linear(input_dim, d_model)
         
         encoder_layer = nn.TransformerEncoderLayer(
@@ -212,46 +224,55 @@ class DeepfakeDetectorTransformer(nn.Module):
         return logits
 
 
-def train_epoch(model: nn.Module, dataloader: DataLoader, 
-                criterion, optimizer, device: torch.device) -> float:
-    """Train for one epoch"""
+def train_epoch(model: nn.Module, dataloader: DataLoader,
+                criterion, optimizer, device: torch.device,
+                scaler: Optional['torch.cuda.amp.GradScaler'] = None) -> float:
+    """Train for one epoch, optionally with AMP mixed precision."""
     model.train()
     total_loss = 0
-    
+    use_amp = scaler is not None
+
     for batch in tqdm(dataloader, desc="Training"):
         features = batch['features'].to(device)
-        labels = batch['label'].to(device)
-        lengths = batch['num_frames']
-        
+        labels   = batch['label'].to(device)
+        lengths  = batch['num_frames']
+
         optimizer.zero_grad()
-        outputs = model(features, lengths)
-        loss = criterion(outputs, labels)
-        
-        loss.backward()
-        optimizer.step()
-        
+
+        if use_amp:
+            with torch.cuda.amp.autocast():
+                outputs = model(features, lengths)
+                loss = criterion(outputs, labels)
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            outputs = model(features, lengths)
+            loss = criterion(outputs, labels)
+            loss.backward()
+            optimizer.step()
+
         total_loss += loss.item()
-    
+
     return total_loss / len(dataloader)
 
 
-def evaluate(model: nn.Module, dataloader: DataLoader, 
-            criterion, device: torch.device) -> Tuple[float, Dict]:
-    """Evaluate model"""
+def evaluate(model: nn.Module, dataloader: DataLoader,
+             criterion, device: torch.device) -> Tuple[float, Dict]:
+    """Evaluate model."""
     model.eval()
     total_loss = 0
-    all_preds = []
+    all_preds  = []
     all_labels = []
-    all_probs = []
-    
+    all_probs  = []
     with torch.no_grad():
         for batch in tqdm(dataloader, desc="Evaluating"):
             features = batch['features'].to(device)
-            labels = batch['label'].to(device)
-            lengths = batch['num_frames']
-            
+            labels   = batch['label'].to(device)
+            lengths  = batch['num_frames']
+
             outputs = model(features, lengths)
-            loss = criterion(outputs, labels)
+            loss    = criterion(outputs, labels)
             
             probs = torch.softmax(outputs, dim=1)
             preds = torch.argmax(outputs, dim=1)
@@ -337,8 +358,12 @@ def main():
                        help='Model architecture to use')
     parser.add_argument('--max-frames', type=int, default=100,
                        help='Maximum frames per video')
-    parser.add_argument('--batch-size', type=int, default=16,
+    parser.add_argument('--batch-size', type=int, default=64,
                        help='Batch size')
+    parser.add_argument('--num-workers', type=int, default=0,
+                       help='DataLoader worker processes (default 0: dataset is '
+                            'fully cached in RAM so workers add no benefit and '
+                            'cause CUDA context races on Windows with PyTorch 1.6)')
     parser.add_argument('--epochs', type=int, default=50,
                        help='Number of training epochs')
     parser.add_argument('--lr', type=float, default=0.001,
@@ -346,7 +371,7 @@ def main():
     parser.add_argument('--hidden-dim', type=int, default=256,
                        help='Hidden dimension size')
     parser.add_argument('--num-layers', type=int, default=2,
-                       help='Number of layers')
+                       help='Number of layers (recommended: 2 for LSTM, 4 for Transformer)')
     parser.add_argument('--dropout', type=float, default=0.3,
                        help='Dropout rate')
     parser.add_argument('--output-dir', type=str, default='detector_output',
@@ -355,12 +380,21 @@ def main():
                        help='Test set split ratio')
     parser.add_argument('--val-split', type=float, default=0.1,
                        help='Validation set split ratio')
+    parser.add_argument('--early-stop-patience', type=int, default=10,
+                       help='Stop training if val F1 does not improve for this many epochs '
+                            '(0 = disabled)')
     
     args = parser.parse_args()
     
     # Setup
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print(f"Using device: {device}")
+    if device.type == 'cuda':
+        # benchmark=True causes CUDNN_STATUS_BAD_PARAM on PyTorch 1.6 bidirectional
+        # LSTM + dropout — cuDNN selects a buggy kernel during its profiling phase.
+        torch.backends.cudnn.benchmark = False
+        print(f"GPU: {torch.cuda.get_device_name(0)}, "
+              f"VRAM: {torch.cuda.get_device_properties(0).total_memory / 1024**3:.1f} GB")
     
     os.makedirs(args.output_dir, exist_ok=True)
     
@@ -392,24 +426,55 @@ def main():
         random_state=42, stratify=train_val_labels
     )
     
-    # Create datasets
-    train_dataset = VideoParameterDataset(train_files, train_labels, 
-                                         args.max_frames, augment=True)
-    val_dataset = VideoParameterDataset(val_files, val_labels, args.max_frames)
-    test_dataset = VideoParameterDataset(test_files, test_labels, args.max_frames)
+    # Compute normalization statistics from the training split only
+    print("Computing per-feature normalization statistics from training set...")
+    norm_mean, norm_std = compute_normalization_stats(
+        train_files, max_frames=args.max_frames
+    )
+    print(f"  mean  range: [{norm_mean.min():.4f}, {norm_mean.max():.4f}]")
+    print(f"  std   range: [{norm_std.min():.4f},  {norm_std.max():.4f}]")
+
+    # Create datasets — val/test receive the same stats so they are scaled
+    # identically to the training data (no data leakage)
+    train_dataset = VideoParameterDataset(
+        train_files, train_labels, args.max_frames, augment=True,
+        norm_mean=norm_mean, norm_std=norm_std
+    )
+    val_dataset = VideoParameterDataset(
+        val_files, val_labels, args.max_frames,
+        norm_mean=norm_mean, norm_std=norm_std
+    )
+    test_dataset = VideoParameterDataset(
+        test_files, test_labels, args.max_frames,
+        norm_mean=norm_mean, norm_std=norm_std
+    )
     
-    # Determine input dimension from first sample
+    # Input dimension is fixed by the schema; verify the first sample agrees
     sample = train_dataset[0]
     input_dim = sample['features'].shape[1]
-    print(f"Input feature dimension: {input_dim}")
+    if input_dim != FEATURE_DIM:
+        raise RuntimeError(
+            f"First training sample has feature dim {input_dim} but "
+            f"FEATURE_DIM={FEATURE_DIM}. Check feature_utils.py and your data."
+        )
+    print(f"Input feature dimension: {input_dim} (matches FEATURE_DIM)")
     
-    # Create dataloaders
-    train_loader = DataLoader(train_dataset, batch_size=args.batch_size, 
-                              shuffle=True, num_workers=4)
-    val_loader = DataLoader(val_dataset, batch_size=args.batch_size, 
-                           shuffle=False, num_workers=4)
-    test_loader = DataLoader(test_dataset, batch_size=args.batch_size, 
-                            shuffle=False, num_workers=4)
+    # Create dataloaders.
+    # pin_memory only helps when workers are pre-fetching; with num_workers=0
+    # it adds allocation cost with no benefit, so we gate it on both conditions.
+    pin = (device.type == 'cuda') and (args.num_workers > 0)
+    train_loader = DataLoader(
+        train_dataset, batch_size=args.batch_size, shuffle=True,
+        num_workers=args.num_workers, pin_memory=pin,
+    )
+    val_loader = DataLoader(
+        val_dataset, batch_size=args.batch_size, shuffle=False,
+        num_workers=args.num_workers, pin_memory=pin,
+    )
+    test_loader = DataLoader(
+        test_dataset, batch_size=args.batch_size, shuffle=False,
+        num_workers=args.num_workers, pin_memory=pin,
+    )
     
     # Create model
     print(f"Creating {args.model_type} model...")
@@ -428,8 +493,14 @@ def main():
     criterion = nn.CrossEntropyLoss()
     optimizer = optim.Adam(model.parameters(), lr=args.lr)
     scheduler = optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, mode='min', factor=0.5, patience=5, verbose=True
+        optimizer, mode='min', factor=0.5, patience=5
     )
+    # AMP requires cuDNN FP16 LSTM input size to be a multiple of 8.
+    # FEATURE_DIM=500 is not a multiple of 8, which causes CUDNN_STATUS_BAD_PARAM
+    # on PyTorch 1.6. Disable AMP; the GTX 1660 Ti has no Tensor Cores so the
+    # compute benefit would be negligible anyway.
+    scaler = None
+    print("AMP disabled (PyTorch 1.6 + non-multiple-of-8 input dim)")
     
     # Training loop
     print("Starting training...")
@@ -440,11 +511,12 @@ def main():
     }
     
     best_val_f1 = 0
-    
+    epochs_no_improve = 0
+
     for epoch in range(args.epochs):
         print(f"\nEpoch {epoch + 1}/{args.epochs}")
         
-        train_loss = train_epoch(model, train_loader, criterion, optimizer, device)
+        train_loss = train_epoch(model, train_loader, criterion, optimizer, device, scaler)
         val_loss, val_metrics = evaluate(model, val_loader, criterion, device)
         
         scheduler.step(val_loss)
@@ -462,9 +534,10 @@ def main():
         print(f"Val Loss: {val_loss:.4f}, Acc: {val_metrics['accuracy']:.4f}, "
               f"F1: {val_metrics['f1']:.4f}, AUC: {val_metrics['auc']:.4f}")
         
-        # Save best model
+        # Save best model / early stopping
         if val_metrics['f1'] > best_val_f1:
             best_val_f1 = val_metrics['f1']
+            epochs_no_improve = 0
             torch.save({
                 'epoch': epoch,
                 'model_state_dict': model.state_dict(),
@@ -476,10 +549,20 @@ def main():
                     'num_layers': args.num_layers,
                     'dropout': args.dropout,
                     'model_type': args.model_type
-                }
+                },
+                'norm_stats': {
+                    'mean': norm_mean.tolist(),
+                    'std':  norm_std.tolist(),
+                },
             }, osp.join(args.output_dir, 'best_model.pth'))
             print(f"Saved best model (F1: {best_val_f1:.4f})")
-    
+        else:
+            epochs_no_improve += 1
+            if args.early_stop_patience > 0 and epochs_no_improve >= args.early_stop_patience:
+                print(f"\nEarly stopping: val F1 did not improve for "
+                      f"{args.early_stop_patience} consecutive epochs.")
+                break
+
     # Evaluate on test set
     print("\nEvaluating on test set...")
     checkpoint = torch.load(osp.join(args.output_dir, 'best_model.pth'))

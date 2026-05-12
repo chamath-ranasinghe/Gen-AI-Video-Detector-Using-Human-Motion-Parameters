@@ -22,6 +22,7 @@ test_parallel/
 **/results.json
 model_architecture/
 extract_logits_motion.py
+models/
 
 # OS
 .DS_Store

@@ -29,6 +29,7 @@ from loguru import logger
 
 # Import from the training script
 from deepfake_detector import DeepfakeDetectorLSTM, DeepfakeDetectorTransformer
+from feature_utils import extract_features, FEATURE_DIM
 
 # Visualization imports
 import matplotlib.pyplot as plt
@@ -82,9 +83,8 @@ class VideoPredictor:
             num_layers = config.get('num_layers', 2)
             dropout = config.get('dropout', 0.3)
         else:
-            # Default values
             print("Warning: Model config not found in checkpoint, using defaults")
-            input_dim = 120
+            input_dim = FEATURE_DIM
             hidden_dim = 256
             num_layers = 2
             dropout = 0.3
@@ -99,8 +99,20 @@ class VideoPredictor:
         self.model.load_state_dict(checkpoint['model_state_dict'])
         self.model = self.model.to(self.device)
         self.model.eval()
-        
+
         self.input_dim = input_dim
+
+        # Load normalization statistics saved during training
+        if 'norm_stats' in checkpoint:
+            self.norm_mean = np.array(checkpoint['norm_stats']['mean'], dtype=np.float32)
+            self.norm_std  = np.array(checkpoint['norm_stats']['std'],  dtype=np.float32)
+            print("Normalization stats loaded from checkpoint")
+        else:
+            print("Warning: no normalization stats in checkpoint — "
+                  "inference will use raw (unnormalized) features")
+            self.norm_mean = None
+            self.norm_std  = None
+
         print(f"Model loaded successfully on {self.device}")
         print(f"Input dimension: {input_dim}")
     
@@ -138,50 +150,14 @@ class VideoPredictor:
     
     def extract_features_from_frame_params(self, frame_param: dict) -> np.ndarray:
         """Extract features from a single frame's parameters"""
-        features = []
-        
-        # Helper function to safely add features
-        def add_feature(value, max_len=None):
-            if np.isscalar(value):
-                features.append(float(value))
-            else:
-                value_flat = np.array(value).flatten()
-                if max_len is not None:
-                    value_flat = value_flat[:max_len]
-                features.extend([float(v) for v in value_flat])
-        
-        # Camera parameters
-        if 'camera_scale' in frame_param:
-            add_feature(frame_param['camera_scale'])
-        if 'camera_translation' in frame_param:
-            add_feature(frame_param['camera_translation'])
-        
-        # Body pose parameters
-        if 'body_pose' in frame_param:
-            add_feature(frame_param['body_pose'])
-        
-        # Global orientation
-        if 'global_orient' in frame_param:
-            add_feature(frame_param['global_orient'])
-        
-        # Shape parameters
-        if 'betas' in frame_param:
-            add_feature(frame_param['betas'])
-        
-        # Hand pose parameters (limit to 15 each)
-        if 'left_hand_pose' in frame_param:
-            add_feature(frame_param['left_hand_pose'], max_len=15)
-        if 'right_hand_pose' in frame_param:
-            add_feature(frame_param['right_hand_pose'], max_len=15)
-        
-        # Jaw pose and expression
-        if 'jaw_pose' in frame_param:
-            add_feature(frame_param['jaw_pose'])
-        if 'expression' in frame_param:
-            add_feature(frame_param['expression'], max_len=10)
-        
-        return np.array(features, dtype=np.float32)
-    
+        return extract_features(frame_param)
+
+    def _normalize(self, frame_features: np.ndarray) -> np.ndarray:
+        """Apply training-set z-score normalization if stats are available."""
+        if self.norm_mean is not None:
+            return (frame_features - self.norm_mean) / self.norm_std
+        return frame_features
+
     def _extract_frames(self, video_path: str, output_folder: str, 
                        frame_rate: int = 5) -> List[str]:
         """Extract frames from video"""
@@ -328,16 +304,25 @@ class VideoPredictor:
         for frame_param in params[:max_frames]:
             features = self.extract_features_from_frame_params(frame_param)
             frame_features.append(features)
-        
+
+        if len(frame_features) == 0:
+            raise RuntimeError(
+                f"No usable frames in '{params_path}'. "
+                f"The file contains {len(params)} parameter entries but none produced features."
+            )
+
         num_actual_frames = len(frame_features)
-        
-        # Pad or truncate to max_frames
-        if len(frame_features) < max_frames:
-            padding = [np.zeros_like(frame_features[0])] * (max_frames - len(frame_features))
-            frame_features.extend(padding)
-        
+
         frame_features = np.stack(frame_features[:max_frames])
-        
+        frame_features = self._normalize(frame_features)
+
+        # Pad to max_frames with zeros (in normalized space)
+        if num_actual_frames < max_frames:
+            padding = np.zeros(
+                (max_frames - num_actual_frames, frame_features.shape[1]), dtype=np.float32
+            )
+            frame_features = np.vstack([frame_features, padding])
+
         # Convert to tensor and add batch dimension
         features_tensor = torch.FloatTensor(frame_features).unsqueeze(0).to(self.device)
         
@@ -416,15 +401,25 @@ class VideoPredictor:
             for frame_param in all_params[:max_frames]:
                 features = self.extract_features_from_frame_params(frame_param)
                 frame_features.append(features)
-            
+
+            if len(frame_features) == 0:
+                raise RuntimeError(
+                    f"No usable frames could be extracted from '{video_path}'. "
+                    f"SMPL-X returned {len(all_params)} parameter entries but none produced features."
+                )
+
             num_actual_frames = len(frame_features)
-            
-            # Pad or truncate
-            if len(frame_features) < max_frames:
-                padding = [np.zeros_like(frame_features[0])] * (max_frames - len(frame_features))
-                frame_features.extend(padding)
-            
+
             frame_features = np.stack(frame_features[:max_frames])
+            frame_features = self._normalize(frame_features)
+
+            # Pad to max_frames with zeros (in normalized space)
+            if num_actual_frames < max_frames:
+                padding = np.zeros(
+                    (max_frames - num_actual_frames, frame_features.shape[1]), dtype=np.float32
+                )
+                frame_features = np.vstack([frame_features, padding])
+
             features_tensor = torch.FloatTensor(frame_features).unsqueeze(0).to(self.device)
             
             # Predict
