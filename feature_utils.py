@@ -43,6 +43,10 @@ FEATURE_SCHEMA: List[Tuple[str, int]] = [
 
 FEATURE_DIM: int = sum(size for _, size in FEATURE_SCHEMA)  # 500
 
+# When temporal derivatives are enabled, velocity and acceleration are appended
+# to each frame, tripling the feature dimension.
+FEATURE_DIM_WITH_DERIVATIVES: int = FEATURE_DIM * 3  # 1500
+
 # Map key -> (offset, size) for fast lookup
 _SLOT_MAP: Dict[str, Tuple[int, int]] = {}
 _offset = 0
@@ -79,6 +83,38 @@ def extract_features(frame_param: dict) -> np.ndarray:
         out[offset : offset + n] = v[:n]
 
     return out
+
+
+def compute_sequence_derivatives(seq: np.ndarray) -> np.ndarray:
+    """
+    Append per-frame velocity (first-order) and acceleration (second-order)
+    finite differences along the feature axis.
+
+    Operates on the *unpadded* real-frame sequence so that no artificial
+    derivative spike is created at the real-frame / zero-pad boundary.
+
+    Boundary handling (zero-order hold at start):
+        velocity[0]     = 0   (no preceding frame)
+        acceleration[0] = 0   (no preceding velocity)
+        acceleration[1] = velocity[1] − velocity[0] = velocity[1]
+
+    Args:
+        seq: float32 array of shape (T, D), T ≥ 1, containing normalized
+             features for T real frames.
+
+    Returns:
+        float32 array of shape (T, 3 × D):
+            columns 0 : D      → original features
+            columns D : 2D     → velocity  (Δx)
+            columns 2D : 3D    → acceleration (Δ²x)
+    """
+    T, D = seq.shape
+    velocity     = np.zeros((T, D), dtype=np.float32)
+    acceleration = np.zeros((T, D), dtype=np.float32)
+    if T > 1:
+        velocity[1:]     = np.diff(seq,      axis=0)  # v[t] = x[t] − x[t−1]
+        acceleration[1:] = np.diff(velocity, axis=0)  # a[t] = v[t] − v[t−1]
+    return np.concatenate([seq, velocity, acceleration], axis=1)
 
 
 def compute_normalization_stats(

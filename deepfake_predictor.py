@@ -29,7 +29,7 @@ from loguru import logger
 
 # Import from the training script
 from deepfake_detector import DeepfakeDetectorLSTM, DeepfakeDetectorTransformer
-from feature_utils import extract_features, FEATURE_DIM
+from feature_utils import extract_features, FEATURE_DIM, compute_sequence_derivatives
 
 # Visualization imports
 import matplotlib.pyplot as plt
@@ -112,6 +112,12 @@ class VideoPredictor:
                   "inference will use raw (unnormalized) features")
             self.norm_mean = None
             self.norm_std  = None
+
+        # Whether this checkpoint was trained with temporal derivative features.
+        # Defaults to False for backward compatibility with older checkpoints.
+        self.add_derivatives: bool = bool(checkpoint.get('add_derivatives', False))
+        if self.add_derivatives:
+            print("Temporal derivatives enabled (velocity + acceleration appended)")
 
         print(f"Model loaded successfully on {self.device}")
         print(f"Input dimension: {input_dim}")
@@ -316,7 +322,12 @@ class VideoPredictor:
         frame_features = np.stack(frame_features[:max_frames])
         frame_features = self._normalize(frame_features)
 
-        # Pad to max_frames with zeros (in normalized space)
+        # Compute temporal derivatives on the unpadded normalized sequence so
+        # no artificial spike appears at the real-frame / zero-pad boundary.
+        if self.add_derivatives:
+            frame_features = compute_sequence_derivatives(frame_features)
+
+        # Pad to max_frames with zeros (in normalized / derivative space)
         if num_actual_frames < max_frames:
             padding = np.zeros(
                 (max_frames - num_actual_frames, frame_features.shape[1]), dtype=np.float32
@@ -413,7 +424,11 @@ class VideoPredictor:
             frame_features = np.stack(frame_features[:max_frames])
             frame_features = self._normalize(frame_features)
 
-            # Pad to max_frames with zeros (in normalized space)
+            # Compute temporal derivatives on the unpadded normalized sequence.
+            if self.add_derivatives:
+                frame_features = compute_sequence_derivatives(frame_features)
+
+            # Pad to max_frames with zeros (in normalized / derivative space)
             if num_actual_frames < max_frames:
                 padding = np.zeros(
                     (max_frames - num_actual_frames, frame_features.shape[1]), dtype=np.float32
@@ -428,10 +443,10 @@ class VideoPredictor:
                 probs = F.softmax(outputs, dim=1)
                 predicted_class = torch.argmax(outputs, dim=1).item()
                 confidence = probs[0, predicted_class].item()
-            
+
             prob_real = probs[0, 0].item()
             prob_fake = probs[0, 1].item()
-            
+
             return {
                 'prediction': 'AI-Generated' if predicted_class == 1 else 'Real',
                 'predicted_class': predicted_class,

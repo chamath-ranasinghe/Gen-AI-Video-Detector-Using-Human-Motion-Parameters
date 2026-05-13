@@ -23,7 +23,10 @@ from torch.utils.data import Dataset, DataLoader
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import accuracy_score, precision_recall_fscore_support, roc_auc_score
 import matplotlib.pyplot as plt
-from feature_utils import extract_features, FEATURE_DIM, compute_normalization_stats
+from feature_utils import (
+    extract_features, FEATURE_DIM, FEATURE_DIM_WITH_DERIVATIVES,
+    compute_normalization_stats, compute_sequence_derivatives,
+)
 
 
 class VideoParameterDataset(Dataset):
@@ -32,7 +35,8 @@ class VideoParameterDataset(Dataset):
     def __init__(self, param_files: List[str], labels: List[int],
                  max_frames: int = 100, augment: bool = False,
                  norm_mean: Optional[np.ndarray] = None,
-                 norm_std: Optional[np.ndarray] = None):
+                 norm_std: Optional[np.ndarray] = None,
+                 add_derivatives: bool = False):
         """
         Args:
             param_files: List of paths to .npz files containing frame parameters
@@ -43,6 +47,9 @@ class VideoParameterDataset(Dataset):
                        from the training split; if None no normalization is applied
             norm_std:  Per-feature std array of shape (FEATURE_DIM,); must be
                        provided together with norm_mean
+            add_derivatives: If True, first- and second-order temporal differences
+                             (velocity and acceleration) are appended to each frame,
+                             tripling the feature dimension to FEATURE_DIM_WITH_DERIVATIVES.
         """
         self.param_files = param_files
         self.labels = labels
@@ -50,12 +57,14 @@ class VideoParameterDataset(Dataset):
         self.augment = augment
         self.norm_mean = norm_mean
         self.norm_std = norm_std
+        self.add_derivatives = add_derivatives
 
-        # Pre-process every file once and cache the result.
+        # Pre-process every file once and cache the raw normalized (unpadded)
+        # sequences.  Padding and derivative computation happen lazily in
+        # __getitem__ so augmentation (jitter) never corrupts the derivatives.
         # Total RAM: ~717 files × 100 frames × 500 dims × 4 B ≈ 143 MB.
-        # This eliminates np.load() disk I/O on every __getitem__ call.
-        self._cache: List[np.ndarray] = []   # (max_frames, FEATURE_DIM) per video
-        self._num_frames: List[int] = []     # actual (unpadded) frame count per video
+        self._cache: List[np.ndarray] = []   # (num_real, FEATURE_DIM) per video
+        self._num_frames: List[int] = []     # real (unpadded) frame count per video
         self._build_cache()
 
     def _build_cache(self):
@@ -80,12 +89,8 @@ class VideoParameterDataset(Dataset):
             if self.norm_mean is not None:
                 arr = (arr - self.norm_mean) / self.norm_std
 
-            if num_real < self.max_frames:
-                padding = np.zeros(
-                    (self.max_frames - num_real, FEATURE_DIM), dtype=np.float32
-                )
-                arr = np.vstack([arr, padding])
-
+            # Store the raw normalized, UNPADDED sequence.
+            # Padding and derivative computation happen in __getitem__.
             self._cache.append(arr.astype(np.float32))
             self._num_frames.append(num_real)
 
@@ -93,42 +98,54 @@ class VideoParameterDataset(Dataset):
         return len(self.param_files)
 
     def __getitem__(self, idx):
-        frame_features = self._cache[idx].copy()  # copy so jitter doesn't mutate cache
-        num_frames = self._num_frames[idx]
+        seq = self._cache[idx].copy()  # (num_real, FEATURE_DIM); copy avoids mutating cache
 
-        # Data augmentation (temporal jittering)
+        # Temporal jitter on raw (unpadded) sequence — must come before derivatives
+        # so jitter does not create artefacts in the derivative channels.
         if self.augment and np.random.random() > 0.5:
-            frame_features, num_frames = self._temporal_jitter(frame_features, num_frames)
+            seq = self._temporal_jitter(seq)
+
+        # Append velocity and acceleration channels BEFORE zero-padding so that
+        # no artificial derivative spike appears at the real-frame / pad boundary.
+        if self.add_derivatives:
+            seq = compute_sequence_derivatives(seq)  # (num_real, FEATURE_DIM * 3)
+
+        num_real, out_dim = seq.shape
+
+        # Trim if longer than max_frames (can only happen if the source file had
+        # more frames than max_frames; the jitter never lengthens the sequence).
+        if num_real > self.max_frames:
+            seq = seq[:self.max_frames]
+            num_real = self.max_frames
+
+        # Zero-pad to max_frames
+        if num_real < self.max_frames:
+            padding = np.zeros((self.max_frames - num_real, out_dim), dtype=np.float32)
+            seq = np.vstack([seq, padding])
 
         return {
-            'features': torch.from_numpy(frame_features),
+            'features': torch.from_numpy(seq),
             'label': torch.LongTensor([self.labels[idx]])[0],
-            'num_frames': num_frames,
+            'num_frames': num_real,
         }
     
     def _extract_features(self, frame_param: dict) -> np.ndarray:
         """Extract relevant features from frame parameters"""
         return extract_features(frame_param)
     
-    def _temporal_jitter(
-        self, features: np.ndarray, num_frames: int
-    ) -> Tuple[np.ndarray, int]:
-        """Drop up to 5 frames from the start of the valid span.
+    def _temporal_jitter(self, seq: np.ndarray) -> np.ndarray:
+        """Drop up to 5 frames from the start of the unpadded sequence.
 
-        This keeps the valid content as a single contiguous prefix so
-        padding masks built from num_frames remain correct.
+        Operates on the raw (unpadded) array returned by _build_cache.
+        Trimming rather than shift-and-zero-pad preserves the contiguous
+        real-frame signal that derivative computation relies on.
         """
-        max_shift = min(5, num_frames - 1)
+        T = len(seq)
+        max_shift = min(5, T - 1)
         if max_shift <= 0:
-            return features, num_frames
+            return seq
         shift = np.random.randint(0, max_shift + 1)
-        if shift == 0:
-            return features, num_frames
-        new_num = num_frames - shift
-        out = features.copy()
-        out[:new_num] = features[shift:num_frames]
-        out[new_num:] = 0.0
-        return out, new_num
+        return seq[shift:] if shift > 0 else seq
 
 
 def _make_padding_mask(
@@ -506,7 +523,13 @@ def main():
     parser.add_argument('--early-stop-patience', type=int, default=10,
                        help='Stop training if val F1 does not improve for this many epochs '
                             '(0 = disabled)')
-    
+    parser.add_argument('--add-derivatives', action='store_true',
+                       help=f'Append per-frame velocity and acceleration '
+                            f'(1st- and 2nd-order temporal differences) to each feature '
+                            f'vector, tripling input_dim to {FEATURE_DIM_WITH_DERIVATIVES}. '
+                            f'Requires retraining from scratch; incompatible with baseline '
+                            f'checkpoints trained without this flag.')
+
     args = parser.parse_args()
     
     # Setup
@@ -561,26 +584,32 @@ def main():
     # identically to the training data (no data leakage)
     train_dataset = VideoParameterDataset(
         train_files, train_labels, args.max_frames, augment=True,
-        norm_mean=norm_mean, norm_std=norm_std
+        norm_mean=norm_mean, norm_std=norm_std,
+        add_derivatives=args.add_derivatives,
     )
     val_dataset = VideoParameterDataset(
         val_files, val_labels, args.max_frames,
-        norm_mean=norm_mean, norm_std=norm_std
+        norm_mean=norm_mean, norm_std=norm_std,
+        add_derivatives=args.add_derivatives,
     )
     test_dataset = VideoParameterDataset(
         test_files, test_labels, args.max_frames,
-        norm_mean=norm_mean, norm_std=norm_std
+        norm_mean=norm_mean, norm_std=norm_std,
+        add_derivatives=args.add_derivatives,
     )
-    
-    # Input dimension is fixed by the schema; verify the first sample agrees
+
+    # Input dimension is determined by the schema (and derivative flag);
+    # verify the first sample agrees so mismatches are caught early.
     sample = train_dataset[0]
     input_dim = sample['features'].shape[1]
-    if input_dim != FEATURE_DIM:
+    expected_dim = FEATURE_DIM_WITH_DERIVATIVES if args.add_derivatives else FEATURE_DIM
+    if input_dim != expected_dim:
         raise RuntimeError(
             f"First training sample has feature dim {input_dim} but "
-            f"FEATURE_DIM={FEATURE_DIM}. Check feature_utils.py and your data."
+            f"expected {expected_dim}. Check feature_utils.py and your data."
         )
-    print(f"Input feature dimension: {input_dim} (matches FEATURE_DIM)")
+    deriv_note = " (original + velocity + acceleration)" if args.add_derivatives else ""
+    print(f"Input feature dimension: {input_dim}{deriv_note}")
     
     # Create dataloaders.
     # pin_memory only helps when workers are pre-fetching; with num_workers=0
@@ -677,6 +706,7 @@ def main():
                     'mean': norm_mean.tolist(),
                     'std':  norm_std.tolist(),
                 },
+                'add_derivatives': args.add_derivatives,
             }, osp.join(args.output_dir, 'best_model.pth'))
             print(f"Saved best model (F1: {best_val_f1:.4f})")
         else:

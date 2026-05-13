@@ -93,19 +93,32 @@ def extract_frames(video_path: str, output_folder: str,
     return frame_paths
 
 
-def detect_bodies_in_frames(frame_paths: List[str], 
-                            device: torch.device,
-                            batch_size: int = 4,
-                            min_score: float = 0.5) -> tuple:
-    """
-    Detect human bodies in frames using Keypoint R-CNN
-    
-    Returns:
-        Tuple of (filtered_frame_paths, bounding_boxes)
-    """
+def load_rcnn_model(device: torch.device) -> torch.nn.Module:
+    """Load Keypoint R-CNN once and return it ready for inference."""
     rcnn_model = keypointrcnn_resnet50_fpn(pretrained=True)
     rcnn_model.eval()
     rcnn_model = rcnn_model.to(device=device)
+    return rcnn_model
+
+
+def detect_bodies_in_frames(frame_paths: List[str],
+                            device: torch.device,
+                            batch_size: int = 4,
+                            min_score: float = 0.5,
+                            rcnn_model: Optional[torch.nn.Module] = None) -> tuple:
+    """
+    Detect human bodies in frames using Keypoint R-CNN.
+
+    Args:
+        rcnn_model: Pre-loaded Keypoint R-CNN model. If None, a new one is
+                    loaded — but callers should prefer passing a cached instance
+                    to avoid reloading the model on every video in batch mode.
+
+    Returns:
+        Tuple of (filtered_frame_paths, bounding_boxes)
+    """
+    if rcnn_model is None:
+        rcnn_model = load_rcnn_model(device)
     
     transform = Compose([ToTensor()])
     
@@ -174,7 +187,7 @@ def process_frames_with_smplx(img_paths: List[str],
         num_workers=num_workers,
         collate_fn=expose_collate,
         drop_last=False,
-        pin_memory=True,
+        pin_memory=(num_workers > 0),
     )
     
     return expose_dloader
@@ -410,8 +423,9 @@ def main():
     video_classes = ['real', 'fake']
     video_extensions = ['.mp4', '.avi', '.mov', '.mkv', '.flv', '.wmv']
     
-    model = None  # Will be initialized on first use
-    
+    model = None       # SMPLXNet — initialized on first use
+    rcnn_model = None  # Keypoint R-CNN — loaded once, reused for all videos
+
     for video_class in video_classes:
         video_folder = osp.join(DATASET_FOLDER, video_class)
         
@@ -472,14 +486,18 @@ def main():
                 logger.error("No frames extracted! Skipping this video.")
                 continue
             
-            # Step 2: Detect bodies in frames
+            # Step 2: Detect bodies in frames (load R-CNN once across all videos)
             logger.info("Step 2: Detecting human bodies in frames")
+            if rcnn_model is None:
+                logger.info("Loading Keypoint R-CNN (first time only)...")
+                rcnn_model = load_rcnn_model(device)
             try:
                 img_paths, bboxes = detect_bodies_in_frames(
                     frame_paths,
                     device,
                     batch_size=args.batch_size,
-                    min_score=args.min_score
+                    min_score=args.min_score,
+                    rcnn_model=rcnn_model,
                 )
             except Exception as e:
                 logger.error(f"Failed to detect bodies: {e}")
