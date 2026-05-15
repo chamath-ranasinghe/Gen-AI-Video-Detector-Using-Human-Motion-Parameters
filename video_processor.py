@@ -34,6 +34,53 @@ import functools
 from threadpoolctl import threadpool_limits
 
 
+def _iou(box_a: np.ndarray, box_b: np.ndarray) -> float:
+    """IoU between two [x1, y1, x2, y2] bounding boxes."""
+    xi1 = max(box_a[0], box_b[0])
+    yi1 = max(box_a[1], box_b[1])
+    xi2 = min(box_a[2], box_b[2])
+    yi2 = min(box_a[3], box_b[3])
+    if xi2 <= xi1 or yi2 <= yi1:
+        return 0.0
+    inter = (xi2 - xi1) * (yi2 - yi1)
+    area_a = (box_a[2] - box_a[0]) * (box_a[3] - box_a[1])
+    area_b = (box_b[2] - box_b[0]) * (box_b[3] - box_b[1])
+    union = area_a + area_b - inter
+    return float(inter / union) if union > 0 else 0.0
+
+
+def filter_params_by_scale(all_params: List[dict]) -> List[dict]:
+    """
+    Remove frames whose weak-perspective camera_scale is an outlier relative
+    to the sequence using the Tukey IQR fence (1.5 × IQR).
+
+    A degenerate ExPose fit — caused by a false-positive crop or severe
+    occlusion — typically produces a camera scale far outside the range of
+    genuine fits in the same video.  Sequences with fewer than 5 frames are
+    returned unchanged (not enough samples for reliable statistics).
+    """
+    if len(all_params) < 5:
+        return all_params
+
+    scales = np.array(
+        [np.array(p['camera_scale']).flatten()[0] for p in all_params],
+        dtype=np.float32,
+    )
+    q1, q3 = np.percentile(scales, [25, 75])
+    iqr = q3 - q1
+    lo = q1 - 1.5 * iqr
+    hi = q3 + 1.5 * iqr
+
+    filtered = [p for p, s in zip(all_params, scales) if lo <= s <= hi]
+    n_removed = len(all_params) - len(filtered)
+    if n_removed > 0:
+        logger.info(
+            f"Scale filter: removed {n_removed}/{len(all_params)} frames "
+            f"with camera_scale outside [{lo:.3f}, {hi:.3f}]"
+        )
+    return filtered
+
+
 def extract_frames(video_path: str, output_folder: str, 
                    frame_rate: int = 1, max_frames: Optional[int] = None) -> List[str]:
     """
@@ -102,55 +149,99 @@ def load_rcnn_model(device: torch.device) -> torch.nn.Module:
 
 
 def detect_bodies_in_frames(frame_paths: List[str],
-                            device: torch.device,
-                            batch_size: int = 4,
-                            min_score: float = 0.5,
-                            rcnn_model: Optional[torch.nn.Module] = None) -> tuple:
+                             device: torch.device,
+                             batch_size: int = 4,
+                             min_score: float = 0.5,
+                             iou_threshold: float = 0.3,
+                             min_keypoint_score: float = 0.3,
+                             rcnn_model: Optional[torch.nn.Module] = None) -> tuple:
     """
-    Detect human bodies in frames using Keypoint R-CNN.
+    Detect human bodies with IoU-based person tracking and keypoint quality
+    filtering.
+
+    Three-layer acceptance gate per frame:
+      1. Detection confidence  — score must be ≥ min_score.
+      2. Temporal consistency  — after the first accepted frame, the chosen
+         detection must overlap the previous track box by IoU ≥ iou_threshold.
+         Frames with no consistent detection are skipped (treated as gaps).
+      3. Keypoint quality      — mean R-CNN keypoint visibility across all 17
+         COCO body keypoints must be ≥ min_keypoint_score.  Low scores are
+         typical of false-positive detections on non-human objects.
 
     Args:
-        rcnn_model: Pre-loaded Keypoint R-CNN model. If None, a new one is
-                    loaded — but callers should prefer passing a cached instance
-                    to avoid reloading the model on every video in batch mode.
+        frame_paths:        Ordered list of frame image paths.
+        device:             Torch compute device.
+        batch_size:         R-CNN inference batch size.
+        min_score:          Minimum detection confidence (gate 1).
+        iou_threshold:      Minimum IoU overlap with previous track box (gate 2).
+        min_keypoint_score: Minimum mean keypoint visibility (gate 3).
+        rcnn_model:         Pre-loaded Keypoint R-CNN; loaded on demand if None.
+                            Pass a cached instance in batch mode to avoid
+                            reloading the model for every video.
 
     Returns:
-        Tuple of (filtered_frame_paths, bounding_boxes)
+        Tuple of (accepted_frame_paths, bounding_boxes).
     """
     if rcnn_model is None:
         rcnn_model = load_rcnn_model(device)
-    
+
     transform = Compose([ToTensor()])
-    
-    img_paths = []
-    bboxes = []
-    
-    # Process frames in batches
+
+    img_paths: List[str] = []
+    bboxes: List[np.ndarray] = []
+    track_box: Optional[np.ndarray] = None   # last accepted box for IoU tracking
+
     for i in tqdm(range(0, len(frame_paths), batch_size), desc="Detecting bodies"):
         batch_paths = frame_paths[i:i + batch_size]
         batch_imgs = []
-        
+
         for path in batch_paths:
             img = cv2.imread(path)
             img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-            img_tensor = transform(img)
-            batch_imgs.append(img_tensor.to(device=device))
-        
+            batch_imgs.append(transform(img).to(device=device))
+
         with torch.no_grad():
             outputs = rcnn_model(batch_imgs)
-        
+
         for idx, output in enumerate(outputs):
-            if len(output['boxes']) == 0:
+            boxes     = output['boxes']
+            scores    = output['scores']
+            keypoints = output['keypoints']   # (N, 17, 3): x, y, visibility
+
+            if len(boxes) == 0:
                 continue
-            
-            # Get the highest scoring detection
-            best_idx = torch.argmax(output['scores']).item()
-            if output['scores'][best_idx].item() >= min_score:
-                bbox = output['boxes'][best_idx].detach().cpu().numpy()
-                img_paths.append(batch_paths[idx])
-                bboxes.append(bbox)
-    
-    logger.info(f"Detected bodies in {len(img_paths)} out of {len(frame_paths)} frames")
+
+            # Gate 1: confidence threshold
+            valid = scores >= min_score
+            if not valid.any():
+                continue
+
+            valid_boxes  = boxes[valid].detach().cpu().numpy()      # (M, 4)
+            valid_scores = scores[valid].detach().cpu().numpy()     # (M,)
+            valid_kps    = keypoints[valid].detach().cpu().numpy()  # (M, 17, 3)
+
+            # Gate 2: IoU tracking
+            if track_box is None:
+                chosen = int(np.argmax(valid_scores))
+            else:
+                ious   = np.array([_iou(track_box, b) for b in valid_boxes])
+                chosen = int(np.argmax(ious))
+                if ious[chosen] < iou_threshold:
+                    continue   # no detection consistent with tracked person
+
+            # Gate 3: keypoint quality
+            mean_kp = float(valid_kps[chosen, :, 2].mean())
+            if mean_kp < min_keypoint_score:
+                continue   # low keypoint confidence → likely a false positive
+
+            track_box = valid_boxes[chosen]
+            img_paths.append(batch_paths[idx])
+            bboxes.append(track_box)
+
+    logger.info(
+        f"Tracking: accepted {len(img_paths)}/{len(frame_paths)} frames "
+        f"(score≥{min_score}, IoU≥{iou_threshold}, mean-kp≥{min_keypoint_score})"
+    )
     return img_paths, bboxes
 
 
@@ -247,11 +338,15 @@ def extract_smplx_parameters(dloader: dutils.DataLoader,
             
             all_params.append(frame_params)
     
-    # Save all parameters
+    # Remove frames whose ExPose camera_scale is an outlier — these typically
+    # correspond to degenerate fits on false-positive or heavily occluded crops.
+    all_params = filter_params_by_scale(all_params)
+
+    # Save filtered parameters
     params_file = osp.join(output_folder, 'all_frame_params.npz')
     np.savez_compressed(params_file, params=all_params)
     logger.info(f"Saved parameters for {len(all_params)} frames to {params_file}")
-    
+
     return all_params
 
 
@@ -276,7 +371,23 @@ def main():
     parser.add_argument('--batch-size', type=int, default=8,
                        help='Batch size for processing')
     parser.add_argument('--min-score', type=float, default=0.5,
-                       help='Minimum detection score for body detection')
+                       help='Minimum R-CNN detection confidence (gate 1 of 3)')
+    parser.add_argument('--iou-threshold', type=float, default=0.3,
+                       help='Minimum IoU overlap with the previous accepted bounding '
+                            'box required to accept a detection as the same person '
+                            '(gate 2 of 3). Prevents identity switches and rejects '
+                            'detections that jump to different objects between frames.')
+    parser.add_argument('--min-keypoint-score', type=float, default=0.3,
+                       help='Minimum mean R-CNN keypoint visibility across all 17 '
+                            'COCO body keypoints (gate 3 of 3). False-positive '
+                            'detections on non-human objects rarely produce confident '
+                            'keypoint estimates.')
+    parser.add_argument('--min-valid-fraction', type=float, default=0.2,
+                       help='Minimum fraction of the reference frame count '
+                            '(--max-frames, or 100 if unset) that must survive all '
+                            'three detection gates AND the ExPose scale filter for a '
+                            'video to produce a usable .npz file. Videos that fall '
+                            'below this threshold are skipped. Default 0.2.')
     parser.add_argument('--keep-frames', action='store_true',
                        help='Keep extracted frame images (default: delete after processing)')
     parser.add_argument('--exp-opts', default=[], nargs='*',
@@ -356,11 +467,24 @@ def main():
                 frame_paths,
                 device,
                 batch_size=args.batch_size,
-                min_score=args.min_score
+                min_score=args.min_score,
+                iou_threshold=args.iou_threshold,
+                min_keypoint_score=args.min_keypoint_score,
             )
-            
+
             if len(img_paths) == 0:
-                logger.warning("No bodies detected in any frames!")
+                logger.error("No human bodies detected in any frames!")
+                sys.exit(1)
+
+            reference_frames = args.max_frames if args.max_frames is not None else 100
+            min_frames = max(1, int(args.min_valid_fraction * reference_frames))
+            if len(img_paths) < min_frames:
+                logger.error(
+                    f"Insufficient tracked detections: {len(img_paths)} frames "
+                    f"accepted but need ≥ {min_frames} "
+                    f"({args.min_valid_fraction*100:.0f}% of {reference_frames}). "
+                    f"Video may contain no consistent human subject."
+                )
                 sys.exit(1)
             
             # Step 3: Load SMPL-X model
@@ -393,21 +517,32 @@ def main():
             with threadpool_limits(limits=1):
                 all_params = extract_smplx_parameters(dloader, model, device, params_folder)
             
+            if len(all_params) < min_frames:
+                logger.error(
+                    f"Too many frames removed by ExPose scale filter: "
+                    f"{len(all_params)} remain but need ≥ {min_frames}. "
+                    f"Video will not produce a usable .npz file."
+                )
+                if not args.keep_frames:
+                    shutil.rmtree(frames_folder, ignore_errors=True)
+                shutil.rmtree(video_output_folder, ignore_errors=True)
+                sys.exit(1)
+
             # Cleanup frames if requested
             if not args.keep_frames:
                 logger.info("Cleaning up frame images")
                 shutil.rmtree(frames_folder)
-            
+
             logger.info(f"✓ Successfully processed video!")
             logger.info(f"✓ Extracted parameters for {len(all_params)} frames")
             logger.info(f"✓ Output saved to: {video_output_folder}")
-            
+
         except Exception as e:
             logger.error(f"Error processing video: {e}")
             import traceback
             traceback.print_exc()
             sys.exit(1)
-        
+
         return  # Exit after single video processing
     
     # ===== BATCH MODE (original behavior) =====
@@ -453,11 +588,15 @@ def main():
         logger.info(f"Output folder: {class_folder}")
         logger.info(f"{'='*70}\n")
         
+        reference_frames = args.max_frames if args.max_frames is not None else 100
+        min_frames = max(1, int(args.min_valid_fraction * reference_frames))
+        skipped = 0
+
         # Process each video in this class
         for video_idx, video_file in enumerate(video_files):
             video_path = osp.join(video_folder, video_file)
             video_name = osp.splitext(video_file)[0]
-            
+
             logger.info(f"\n{'-'*60}")
             logger.info(f"[{video_class.upper()}] Processing video {video_idx + 1}/{len(video_files)}: {video_file}")
             logger.info(f"{'-'*60}")
@@ -497,18 +636,33 @@ def main():
                     device,
                     batch_size=args.batch_size,
                     min_score=args.min_score,
+                    iou_threshold=args.iou_threshold,
+                    min_keypoint_score=args.min_keypoint_score,
                     rcnn_model=rcnn_model,
                 )
             except Exception as e:
                 logger.error(f"Failed to detect bodies: {e}")
                 if not args.keep_frames:
-                    shutil.rmtree(frames_folder)
+                    shutil.rmtree(frames_folder, ignore_errors=True)
                 continue
-            
+
             if len(img_paths) == 0:
-                logger.warning("No bodies detected in any frames! Skipping this video.")
+                logger.warning("No bodies detected — skipping video.")
+                skipped += 1
                 if not args.keep_frames:
-                    shutil.rmtree(frames_folder)
+                    shutil.rmtree(frames_folder, ignore_errors=True)
+                shutil.rmtree(video_output_folder, ignore_errors=True)
+                continue
+
+            if len(img_paths) < min_frames:
+                logger.warning(
+                    f"Only {len(img_paths)} frames accepted after tracking/quality "
+                    f"gates (need ≥ {min_frames}) — skipping video."
+                )
+                skipped += 1
+                if not args.keep_frames:
+                    shutil.rmtree(frames_folder, ignore_errors=True)
+                shutil.rmtree(video_output_folder, ignore_errors=True)
                 continue
             
             # Step 3: Setup SMPL-X model (only once)
@@ -553,14 +707,31 @@ def main():
                     shutil.rmtree(frames_folder)
                 continue
             
+            if len(all_params) < min_frames:
+                logger.warning(
+                    f"Only {len(all_params)} frames remain after ExPose scale "
+                    f"filter (need ≥ {min_frames}) — skipping video."
+                )
+                skipped += 1
+                if not args.keep_frames:
+                    shutil.rmtree(frames_folder, ignore_errors=True)
+                shutil.rmtree(video_output_folder, ignore_errors=True)
+                continue
+
             # Cleanup frames if requested
             if not args.keep_frames:
                 logger.info("Cleaning up frame images")
                 shutil.rmtree(frames_folder)
-            
+
             logger.info(f"✓ Successfully processed {len(all_params)} frames from {video_file}")
             logger.info(f"✓ Output saved to: {video_output_folder}")
-    
+
+        if skipped:
+            logger.warning(
+                f"[{video_class.upper()}] {skipped}/{len(video_files)} video(s) "
+                f"skipped due to insufficient valid frames."
+            )
+
     logger.info(f"\n{'='*70}")
     logger.info(f"ALL PROCESSING COMPLETE!")
     logger.info(f"Results saved to: {output_base}")

@@ -175,6 +175,53 @@ class VideoPredictor:
             return (frame_features - self.norm_mean) / self.norm_std
         return frame_features
 
+    @staticmethod
+    def _iou(box_a: np.ndarray, box_b: np.ndarray) -> float:
+        """IoU between two [x1, y1, x2, y2] bounding boxes."""
+        xi1 = max(box_a[0], box_b[0])
+        yi1 = max(box_a[1], box_b[1])
+        xi2 = min(box_a[2], box_b[2])
+        yi2 = min(box_a[3], box_b[3])
+        if xi2 <= xi1 or yi2 <= yi1:
+            return 0.0
+        inter = (xi2 - xi1) * (yi2 - yi1)
+        area_a = (box_a[2] - box_a[0]) * (box_a[3] - box_a[1])
+        area_b = (box_b[2] - box_b[0]) * (box_b[3] - box_b[1])
+        union = area_a + area_b - inter
+        return float(inter / union) if union > 0 else 0.0
+
+    @staticmethod
+    def _filter_params_by_scale(all_params: List[dict]) -> List[dict]:
+        """
+        Drop frames whose weak-perspective camera_scale is an outlier relative
+        to the rest of the sequence, using the Tukey IQR fence (1.5 × IQR).
+
+        A degenerate ExPose fit — caused by a non-human crop or severe occlusion
+        — typically produces a camera scale far outside the range of the genuine
+        fits in the same video.  Fewer than 5 frames is not enough for reliable
+        statistics, so those sequences are returned unchanged.
+        """
+        if len(all_params) < 5:
+            return all_params
+
+        scales = np.array(
+            [np.array(p['camera_scale']).flatten()[0] for p in all_params],
+            dtype=np.float32,
+        )
+        q1, q3 = np.percentile(scales, [25, 75])
+        iqr = q3 - q1
+        lo = q1 - 1.5 * iqr
+        hi = q3 + 1.5 * iqr
+
+        filtered = [p for p, s in zip(all_params, scales) if lo <= s <= hi]
+        n_removed = len(all_params) - len(filtered)
+        if n_removed > 0:
+            logger.info(
+                f"Scale filter: removed {n_removed}/{len(all_params)} frames "
+                f"with camera_scale outside [{lo:.3f}, {hi:.3f}]"
+            )
+        return filtered
+
     def _extract_frames(self, video_path: str, output_folder: str, 
                        frame_rate: int = 5) -> List[str]:
         """Extract frames from video"""
@@ -207,41 +254,93 @@ class VideoPredictor:
         return frame_paths
     
     def _detect_bodies(self, frame_paths: List[str], batch_size: int = 4,
-                      min_score: float = 0.5) -> tuple:
-        """Detect human bodies in frames"""
+                       min_score: float = 0.5, iou_threshold: float = 0.3,
+                       min_keypoint_score: float = 0.3) -> tuple:
+        """
+        Detect human bodies with IoU-based person tracking and keypoint quality
+        filtering.
+
+        Three-layer acceptance gate per frame:
+          1. Detection confidence  — score must be ≥ min_score.
+          2. Temporal consistency  — after the first accepted frame, the chosen
+             detection must overlap the previous track box by IoU ≥ iou_threshold.
+             Frames with no consistent detection are skipped (gap).
+          3. Keypoint quality      — mean R-CNN keypoint visibility across all 17
+             COCO body keypoints must be ≥ min_keypoint_score.  Low scores are
+             typical of false-positive detections on non-human objects.
+
+        Args:
+            frame_paths:        Ordered list of frame image paths.
+            batch_size:         R-CNN inference batch size.
+            min_score:          Minimum detection confidence to consider a box.
+            iou_threshold:      Minimum IoU with previous track box (gates 2).
+            min_keypoint_score: Minimum mean keypoint visibility (gate 3).
+
+        Returns:
+            (img_paths, bboxes): Accepted frame paths and corresponding boxes.
+        """
         rcnn_model = keypointrcnn_resnet50_fpn(pretrained=True)
         rcnn_model.eval()
         rcnn_model = rcnn_model.to(device=self.device)
-        
+
         transform = Compose([ToTensor()])
-        
-        img_paths = []
-        bboxes = []
-        
+
+        img_paths: List[str] = []
+        bboxes: List[np.ndarray] = []
+        track_box: Optional[np.ndarray] = None   # last accepted box for IoU tracking
+
         for i in tqdm(range(0, len(frame_paths), batch_size), desc="Detecting bodies"):
             batch_paths = frame_paths[i:i + batch_size]
             batch_imgs = []
-            
+
             for path in batch_paths:
                 img = cv2.imread(path)
                 img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-                img_tensor = transform(img)
-                batch_imgs.append(img_tensor.to(device=self.device))
-            
+                batch_imgs.append(transform(img).to(device=self.device))
+
             with torch.no_grad():
                 outputs = rcnn_model(batch_imgs)
-            
+
             for idx, output in enumerate(outputs):
-                if len(output['boxes']) == 0:
+                boxes     = output['boxes']
+                scores    = output['scores']
+                keypoints = output['keypoints']   # (N, 17, 3): x, y, visibility
+
+                if len(boxes) == 0:
                     continue
-                
-                best_idx = torch.argmax(output['scores']).item()
-                if output['scores'][best_idx].item() >= min_score:
-                    bbox = output['boxes'][best_idx].detach().cpu().numpy()
-                    img_paths.append(batch_paths[idx])
-                    bboxes.append(bbox)
-        
-        logger.info(f"Detected bodies in {len(img_paths)} out of {len(frame_paths)} frames")
+
+                # Gate 1: confidence threshold
+                valid = scores >= min_score
+                if not valid.any():
+                    continue
+
+                valid_boxes = boxes[valid].detach().cpu().numpy()       # (M, 4)
+                valid_scores = scores[valid].detach().cpu().numpy()     # (M,)
+                valid_kps   = keypoints[valid].detach().cpu().numpy()   # (M, 17, 3)
+
+                # Gate 2: IoU tracking — pick highest-score on first frame,
+                # then the best-overlapping detection on subsequent frames.
+                if track_box is None:
+                    chosen = int(np.argmax(valid_scores))
+                else:
+                    ious   = np.array([self._iou(track_box, b) for b in valid_boxes])
+                    chosen = int(np.argmax(ious))
+                    if ious[chosen] < iou_threshold:
+                        continue   # no detection consistent with tracked person
+
+                # Gate 3: keypoint quality — mean visibility across 17 keypoints
+                mean_kp = float(valid_kps[chosen, :, 2].mean())
+                if mean_kp < min_keypoint_score:
+                    continue   # poor keypoint confidence → likely a false positive
+
+                track_box = valid_boxes[chosen]
+                img_paths.append(batch_paths[idx])
+                bboxes.append(track_box)
+
+        logger.info(
+            f"Tracking: accepted {len(img_paths)}/{len(frame_paths)} frames "
+            f"(score≥{min_score}, IoU≥{iou_threshold}, mean-kp≥{min_keypoint_score})"
+        )
         return img_paths, bboxes
     
     def _extract_smplx_params(self, img_paths: List[str], bboxes: List[np.ndarray]) -> List[dict]:
@@ -301,21 +400,34 @@ class VideoPredictor:
         
         return all_params
     
-    def predict_from_params(self, params_path: str, max_frames: int = 100) -> Dict:
+    def predict_from_params(self, params_path: str, max_frames: int = 100,
+                            min_valid_fraction: float = 0.2) -> Dict:
         """
-        Predict from pre-extracted parameters
-        
+        Predict from pre-extracted parameters.
+
         Args:
-            params_path: Path to .npz file containing frame parameters
-            max_frames: Maximum number of frames to use
-        
+            params_path:         Path to .npz file containing frame parameters.
+            max_frames:          Maximum number of frames to use.
+            min_valid_fraction:  Minimum fraction of max_frames that must be
+                                 present in the file before a prediction is
+                                 attempted.  Default 0.2.
+
         Returns:
-            Dictionary with prediction results
+            Dictionary with prediction results.
         """
         # Load parameters
         data = np.load(params_path, allow_pickle=True)
         params = data['params']
-        
+
+        min_frames = max(1, int(min_valid_fraction * max_frames))
+        num_available = min(len(params), max_frames)
+        if num_available < min_frames:
+            raise RuntimeError(
+                f"'{params_path}' has only {num_available} frame(s) "
+                f"(need ≥ {min_frames}, which is {min_valid_fraction*100:.0f}% "
+                f"of max_frames={max_frames})."
+            )
+
         # Extract features from each frame
         frame_features = []
         for frame_param in params[:max_frames]:
@@ -371,18 +483,23 @@ class VideoPredictor:
         }
 
     def predict_from_video(self, video_path: str, frame_rate: int = 5,
-                          max_frames: int = 100, cleanup: bool = True) -> Dict:
+                          max_frames: int = 100, cleanup: bool = True,
+                          min_valid_fraction: float = 0.2) -> Dict:
         """
-        Predict directly from video file
-        
+        Predict directly from video file.
+
         Args:
-            video_path: Path to video file
-            frame_rate: Extract every Nth frame
-            max_frames: Maximum number of frames to process
-            cleanup: Whether to delete temporary files
-        
+            video_path:          Path to video file.
+            frame_rate:          Extract every Nth decoded frame.
+            max_frames:          Maximum number of frames to process.
+            cleanup:             Delete temporary frame files after prediction.
+            min_valid_fraction:  Minimum fraction of max_frames that must survive
+                                 both the tracking/keypoint gate and the ExPose
+                                 scale filter before a prediction is attempted.
+                                 Default 0.2 → at least 20 frames for max_frames=100.
+
         Returns:
-            Dictionary with prediction results
+            Dictionary with prediction results.
         """
         if not SMPLX_AVAILABLE:
             raise ImportError("SMPL-X modules not available. Please install ExPose.")
@@ -410,7 +527,16 @@ class VideoPredictor:
             
             if len(img_paths) == 0:
                 raise RuntimeError("No human bodies detected in video")
-            
+
+            min_frames = max(1, int(min_valid_fraction * max_frames))
+            if len(img_paths) < min_frames:
+                raise RuntimeError(
+                    f"Insufficient tracked detections: {len(img_paths)} frames accepted "
+                    f"but need ≥ {min_frames} ({min_valid_fraction*100:.0f}% of "
+                    f"max_frames={max_frames}). Video may contain no consistent human "
+                    f"subject or too many false-positive detections."
+                )
+
             # Step 3: Extract SMPL-X parameters
             logger.info("Step 3: Extracting body parameters...")
             with threadpool_limits(limits=1):
@@ -418,7 +544,16 @@ class VideoPredictor:
             
             if len(all_params) == 0:
                 raise RuntimeError("Failed to extract body parameters")
-            
+
+            # Filter frames with outlier camera scale — degenerate ExPose fits
+            # from non-human crops produce extreme scale values.
+            all_params = self._filter_params_by_scale(all_params)
+            if len(all_params) < min_frames:
+                raise RuntimeError(
+                    f"Too many frames removed by ExPose scale filter: "
+                    f"{len(all_params)} remain but need ≥ {min_frames}."
+                )
+
             # Step 4: Extract features and predict
             logger.info("Step 4: Making prediction...")
             frame_features = []
@@ -501,9 +636,12 @@ def print_prediction_result(result: Dict, video_name: str):
 
 
 def batch_predict(model_path: str, params_dir: str, model_type: str = 'lstm',
-                 true_label: Optional[str] = None) -> List[Dict]:
+                  true_label: Optional[str] = None, max_frames: int = 100,
+                  min_valid_fraction: float = 0.2) -> List[Dict]:
     """
-    Predict on multiple videos and calculate accuracy if labels are known
+    Predict on multiple videos and calculate accuracy if labels are known.
+    Videos that do not meet the min_valid_fraction frame-count threshold are
+    skipped and counted separately so they do not inflate accuracy.
     """
     predictor = VideoPredictor(model_path, model_type)
     
@@ -526,25 +664,32 @@ def batch_predict(model_path: str, params_dir: str, model_type: str = 'lstm',
     # Predict on all files
     results = []
     correct_predictions = 0
-    
+    skipped = 0
+
     for param_file in tqdm(param_files, desc="Processing videos"):
         video_name = osp.basename(osp.dirname(param_file))
-        
+
         try:
-            result = predictor.predict_from_params(param_file)
+            result = predictor.predict_from_params(
+                param_file, max_frames=max_frames,
+                min_valid_fraction=min_valid_fraction,
+            )
             result['video_name'] = video_name
             result['param_file'] = param_file
             results.append(result)
-            
-            # Check accuracy if true label is provided
+
             if true_label:
                 predicted_label = 'fake' if result['predicted_class'] == 1 else 'real'
                 if predicted_label == true_label.lower():
                     correct_predictions += 1
-        
+
         except Exception as e:
-            print(f"\nError processing {video_name}: {e}")
+            skipped += 1
+            print(f"\nSkipped {video_name}: {e}")
             continue
+
+    if skipped:
+        print(f"\n[Warning] {skipped} video(s) skipped — excluded from accuracy denominator.")
     
     # Print summary
     print("\n" + "="*70)
@@ -663,11 +808,14 @@ def batch_predict(model_path: str, params_dir: str, model_type: str = 'lstm',
 
 
 def batch_predict_videos(model_path: str, video_dir: str, model_type: str = 'lstm',
-                        expose_config: str = None, frame_rate: int = 5,
-                        max_frames: int = 100, true_label: Optional[str] = None,
-                        cleanup: bool = True) -> List[Dict]:
+                         expose_config: str = None, frame_rate: int = 5,
+                         max_frames: int = 100, true_label: Optional[str] = None,
+                         cleanup: bool = True,
+                         min_valid_fraction: float = 0.2) -> List[Dict]:
     """
-    Predict on multiple videos directly
+    Predict on multiple videos directly.
+    Videos that do not meet the min_valid_fraction threshold are skipped and
+    counted separately so they do not inflate accuracy.
     """
     predictor = VideoPredictor(model_path, model_type, expose_config=expose_config)
     
@@ -689,27 +837,32 @@ def batch_predict_videos(model_path: str, video_dir: str, model_type: str = 'lst
     # Predict on all videos
     results = []
     correct_predictions = 0
-    
+    skipped = 0
+
     for video_file in tqdm(video_files, desc="Processing videos"):
         video_path = osp.join(video_dir, video_file)
-        
+
         try:
             result = predictor.predict_from_video(
-                video_path, frame_rate, max_frames, cleanup
+                video_path, frame_rate, max_frames, cleanup,
+                min_valid_fraction=min_valid_fraction,
             )
             result['video_name'] = video_file
             result['video_path'] = video_path
             results.append(result)
-            
-            # Check accuracy if true label is provided
+
             if true_label:
                 predicted_label = 'fake' if result['predicted_class'] == 1 else 'real'
                 if predicted_label == true_label.lower():
                     correct_predictions += 1
-        
+
         except Exception as e:
-            print(f"\nError processing {video_file}: {e}")
+            skipped += 1
+            print(f"\nSkipped {video_file}: {e}")
             continue
+
+    if skipped:
+        print(f"\n[Warning] {skipped} video(s) skipped — excluded from accuracy denominator.")
     
     # Print summary
     print("\n" + "="*70)
@@ -785,6 +938,12 @@ def main():
     # Processing parameters
     parser.add_argument('--max-frames', type=int, default=100,
                        help='Maximum number of frames to analyze')
+    parser.add_argument('--min-valid-fraction', type=float, default=0.2,
+                       help='Minimum fraction of --max-frames that must survive '
+                            'tracking, keypoint quality, and ExPose scale filtering '
+                            'before a prediction is attempted. '
+                            'Default 0.2 → 20 frames for max-frames=100. '
+                            'Applies to both video and params input modes.')
     parser.add_argument('--keep-temp', action='store_true',
                        help='Keep temporary files (for video input)')
     
@@ -830,10 +989,11 @@ def main():
             print("This may take several minutes...")
             
             result = predictor.predict_from_video(
-                args.video_path, 
+                args.video_path,
                 frame_rate=args.frame_rate,
                 max_frames=args.max_frames,
-                cleanup=not args.keep_temp
+                cleanup=not args.keep_temp,
+                min_valid_fraction=args.min_valid_fraction,
             )
             print_prediction_result(result, video_name)
             
@@ -855,7 +1015,10 @@ def main():
             video_name = osp.basename(osp.dirname(args.params_path))
             print(f"\nAnalyzing video: {video_name}")
             
-            result = predictor.predict_from_params(args.params_path, args.max_frames)
+            result = predictor.predict_from_params(
+                args.params_path, args.max_frames,
+                min_valid_fraction=args.min_valid_fraction,
+            )
             print_prediction_result(result, video_name)
             
             if args.save_results:
@@ -876,7 +1039,8 @@ def main():
             results = batch_predict_videos(
                 args.model_path, args.video_dir, args.model_type,
                 args.expose_config, args.frame_rate, args.max_frames,
-                args.true_label, not args.keep_temp
+                args.true_label, not args.keep_temp,
+                min_valid_fraction=args.min_valid_fraction,
             )
         else:
             # Batch params prediction
@@ -886,7 +1050,8 @@ def main():
             
             results = batch_predict(
                 args.model_path, args.params_dir, args.model_type,
-                args.true_label
+                args.true_label, args.max_frames,
+                min_valid_fraction=args.min_valid_fraction,
             )
         
         # Save results if requested
