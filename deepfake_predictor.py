@@ -29,7 +29,10 @@ from loguru import logger
 
 # Import from the training script
 from deepfake_detector import DeepfakeDetectorLSTM, DeepfakeDetectorTransformer
-from feature_utils import extract_features, FEATURE_DIM, compute_sequence_derivatives
+from feature_utils import (
+    extract_features, FEATURE_DIM, FEATURE_DIM_MOTION,
+    compute_sequence_derivatives, build_motion_sequence,
+)
 
 # Visualization imports
 import matplotlib.pyplot as plt
@@ -118,6 +121,14 @@ class VideoPredictor:
         self.add_derivatives: bool = bool(checkpoint.get('add_derivatives', False))
         if self.add_derivatives:
             print("Temporal derivatives enabled (velocity + acceleration appended)")
+
+        # Motion feature mode: global_orient normalised to frame 0, pose params
+        # replaced with velocity + acceleration, betas kept absolute.
+        self.use_motion_features: bool = bool(checkpoint.get('use_motion_features', False))
+        if self.use_motion_features:
+            print("Motion feature mode enabled "
+                  "(pose velocity + acceleration + absolute betas, "
+                  f"input_dim={FEATURE_DIM_MOTION})")
 
         print(f"Model loaded successfully on {self.device}")
         print(f"Input dimension: {input_dim}")
@@ -322,12 +333,14 @@ class VideoPredictor:
         frame_features = np.stack(frame_features[:max_frames])
         frame_features = self._normalize(frame_features)
 
-        # Compute temporal derivatives on the unpadded normalized sequence so
+        # Build temporal features on the unpadded normalised sequence so that
         # no artificial spike appears at the real-frame / zero-pad boundary.
-        if self.add_derivatives:
+        if self.use_motion_features:
+            frame_features = build_motion_sequence(frame_features)
+        elif self.add_derivatives:
             frame_features = compute_sequence_derivatives(frame_features)
 
-        # Pad to max_frames with zeros (in normalized / derivative space)
+        # Pad to max_frames with zeros
         if num_actual_frames < max_frames:
             padding = np.zeros(
                 (max_frames - num_actual_frames, frame_features.shape[1]), dtype=np.float32
@@ -424,11 +437,13 @@ class VideoPredictor:
             frame_features = np.stack(frame_features[:max_frames])
             frame_features = self._normalize(frame_features)
 
-            # Compute temporal derivatives on the unpadded normalized sequence.
-            if self.add_derivatives:
+            # Build temporal features on the unpadded normalised sequence.
+            if self.use_motion_features:
+                frame_features = build_motion_sequence(frame_features)
+            elif self.add_derivatives:
                 frame_features = compute_sequence_derivatives(frame_features)
 
-            # Pad to max_frames with zeros (in normalized / derivative space)
+            # Pad to max_frames with zeros
             if num_actual_frames < max_frames:
                 padding = np.zeros(
                     (max_frames - num_actual_frames, frame_features.shape[1]), dtype=np.float32

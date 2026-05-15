@@ -25,7 +25,9 @@ from sklearn.metrics import accuracy_score, precision_recall_fscore_support, roc
 import matplotlib.pyplot as plt
 from feature_utils import (
     extract_features, FEATURE_DIM, FEATURE_DIM_WITH_DERIVATIVES,
+    FEATURE_DIM_MOTION,
     compute_normalization_stats, compute_sequence_derivatives,
+    build_motion_sequence,
 )
 
 
@@ -36,7 +38,8 @@ class VideoParameterDataset(Dataset):
                  max_frames: int = 100, augment: bool = False,
                  norm_mean: Optional[np.ndarray] = None,
                  norm_std: Optional[np.ndarray] = None,
-                 add_derivatives: bool = False):
+                 add_derivatives: bool = False,
+                 use_motion_features: bool = False):
         """
         Args:
             param_files: List of paths to .npz files containing frame parameters
@@ -47,10 +50,20 @@ class VideoParameterDataset(Dataset):
                        from the training split; if None no normalization is applied
             norm_std:  Per-feature std array of shape (FEATURE_DIM,); must be
                        provided together with norm_mean
-            add_derivatives: If True, first- and second-order temporal differences
-                             (velocity and acceleration) are appended to each frame,
-                             tripling the feature dimension to FEATURE_DIM_WITH_DERIVATIVES.
+            add_derivatives: If True, velocity and acceleration are *appended*
+                             alongside originals, tripling the feature dimension
+                             to FEATURE_DIM_WITH_DERIVATIVES.
+            use_motion_features: If True, use motion-only features via
+                             build_motion_sequence(): global_orient is normalised
+                             relative to frame 0, pose params are replaced with
+                             velocity + acceleration, betas are kept absolute.
+                             Output dim becomes FEATURE_DIM_MOTION (984).
+                             Mutually exclusive with add_derivatives.
         """
+        if add_derivatives and use_motion_features:
+            raise ValueError(
+                "--add-derivatives and --motion-features are mutually exclusive."
+            )
         self.param_files = param_files
         self.labels = labels
         self.max_frames = max_frames
@@ -58,6 +71,7 @@ class VideoParameterDataset(Dataset):
         self.norm_mean = norm_mean
         self.norm_std = norm_std
         self.add_derivatives = add_derivatives
+        self.use_motion_features = use_motion_features
 
         # Pre-process every file once and cache the raw normalized (unpadded)
         # sequences.  Padding and derivative computation happen lazily in
@@ -105,9 +119,14 @@ class VideoParameterDataset(Dataset):
         if self.augment and np.random.random() > 0.5:
             seq = self._temporal_jitter(seq)
 
-        # Append velocity and acceleration channels BEFORE zero-padding so that
-        # no artificial derivative spike appears at the real-frame / pad boundary.
-        if self.add_derivatives:
+        # Build temporal features BEFORE zero-padding so that no artificial
+        # spike appears at the real-frame / pad boundary.
+        if self.use_motion_features:
+            # Replace absolute pose values with velocity + acceleration;
+            # normalises global_orient relative to frame 0 first.
+            seq = build_motion_sequence(seq)         # (num_real, FEATURE_DIM_MOTION)
+        elif self.add_derivatives:
+            # Append velocity + acceleration alongside originals.
             seq = compute_sequence_derivatives(seq)  # (num_real, FEATURE_DIM * 3)
 
         num_real, out_dim = seq.shape
@@ -525,13 +544,23 @@ def main():
                             '(0 = disabled)')
     parser.add_argument('--add-derivatives', action='store_true',
                        help=f'Append per-frame velocity and acceleration '
-                            f'(1st- and 2nd-order temporal differences) to each feature '
-                            f'vector, tripling input_dim to {FEATURE_DIM_WITH_DERIVATIVES}. '
-                            f'Requires retraining from scratch; incompatible with baseline '
-                            f'checkpoints trained without this flag.')
+                            f'(1st- and 2nd-order temporal differences) alongside originals, '
+                            f'tripling input_dim to {FEATURE_DIM_WITH_DERIVATIVES}. '
+                            f'Mutually exclusive with --motion-features.')
+    parser.add_argument('--motion-features', action='store_true',
+                       help=f'Use motion-only features (recommended). '
+                            f'global_orient is normalised relative to frame 0 to remove '
+                            f'camera orientation bias; all pose params are replaced with '
+                            f'velocity (Δ pose) and acceleration (Δ² pose); betas are kept '
+                            f'as absolute values. Input dim becomes {FEATURE_DIM_MOTION}. '
+                            f'Mutually exclusive with --add-derivatives. '
+                            f'Requires retraining from scratch.')
 
     args = parser.parse_args()
-    
+
+    if args.add_derivatives and args.motion_features:
+        parser.error("--add-derivatives and --motion-features are mutually exclusive.")
+
     # Setup
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print(f"Using device: {device}")
@@ -586,30 +615,40 @@ def main():
         train_files, train_labels, args.max_frames, augment=True,
         norm_mean=norm_mean, norm_std=norm_std,
         add_derivatives=args.add_derivatives,
+        use_motion_features=args.motion_features,
     )
     val_dataset = VideoParameterDataset(
         val_files, val_labels, args.max_frames,
         norm_mean=norm_mean, norm_std=norm_std,
         add_derivatives=args.add_derivatives,
+        use_motion_features=args.motion_features,
     )
     test_dataset = VideoParameterDataset(
         test_files, test_labels, args.max_frames,
         norm_mean=norm_mean, norm_std=norm_std,
         add_derivatives=args.add_derivatives,
+        use_motion_features=args.motion_features,
     )
 
     # Input dimension is determined by the schema (and derivative flag);
     # verify the first sample agrees so mismatches are caught early.
     sample = train_dataset[0]
     input_dim = sample['features'].shape[1]
-    expected_dim = FEATURE_DIM_WITH_DERIVATIVES if args.add_derivatives else FEATURE_DIM
+    if args.motion_features:
+        expected_dim = FEATURE_DIM_MOTION
+        dim_note = " (pose velocity + acceleration + absolute betas)"
+    elif args.add_derivatives:
+        expected_dim = FEATURE_DIM_WITH_DERIVATIVES
+        dim_note = " (original + velocity + acceleration)"
+    else:
+        expected_dim = FEATURE_DIM
+        dim_note = ""
     if input_dim != expected_dim:
         raise RuntimeError(
             f"First training sample has feature dim {input_dim} but "
             f"expected {expected_dim}. Check feature_utils.py and your data."
         )
-    deriv_note = " (original + velocity + acceleration)" if args.add_derivatives else ""
-    print(f"Input feature dimension: {input_dim}{deriv_note}")
+    print(f"Input feature dimension: {input_dim}{dim_note}")
     
     # Create dataloaders.
     # pin_memory only helps when workers are pre-fetching; with num_workers=0
@@ -707,6 +746,7 @@ def main():
                     'std':  norm_std.tolist(),
                 },
                 'add_derivatives': args.add_derivatives,
+                'use_motion_features': args.motion_features,
             }, osp.join(args.output_dir, 'best_model.pth'))
             print(f"Saved best model (F1: {best_val_f1:.4f})")
         else:
