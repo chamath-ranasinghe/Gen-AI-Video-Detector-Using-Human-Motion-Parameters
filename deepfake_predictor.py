@@ -371,7 +371,8 @@ class VideoPredictor:
         }
 
     def predict_from_video(self, video_path: str, frame_rate: int = 5,
-                          max_frames: int = 100, cleanup: bool = True) -> Dict:
+                          max_frames: int = 100, cleanup: bool = True,
+                          save_params_path: str = None) -> Dict:
         """
         Predict directly from video file
         
@@ -380,6 +381,8 @@ class VideoPredictor:
             frame_rate: Extract every Nth frame
             max_frames: Maximum number of frames to process
             cleanup: Whether to delete temporary files
+            save_params_path: Optional path to save all_frame_params.npz for
+                              downstream explainability analysis.
         
         Returns:
             Dictionary with prediction results
@@ -418,7 +421,14 @@ class VideoPredictor:
             
             if len(all_params) == 0:
                 raise RuntimeError("Failed to extract body parameters")
-            
+
+            # Optionally persist raw SMPL-X params before cleanup (for explainability).
+            if save_params_path and all_params:
+                import os as _os
+                _os.makedirs(osp.dirname(osp.abspath(save_params_path)), exist_ok=True)
+                np.savez(save_params_path, params=np.array(all_params, dtype=object))
+                logger.info(f"Saved SMPL-X params to {save_params_path}")
+
             # Step 4: Extract features and predict
             logger.info("Step 4: Making prediction...")
             frame_features = []
@@ -665,9 +675,13 @@ def batch_predict(model_path: str, params_dir: str, model_type: str = 'lstm',
 def batch_predict_videos(model_path: str, video_dir: str, model_type: str = 'lstm',
                         expose_config: str = None, frame_rate: int = 5,
                         max_frames: int = 100, true_label: Optional[str] = None,
-                        cleanup: bool = True) -> List[Dict]:
+                        cleanup: bool = True, save_params_dir: str = None) -> List[Dict]:
     """
-    Predict on multiple videos directly
+    Predict on multiple videos directly.
+
+    save_params_dir: If given, each video's raw SMPL-X params are written to
+        ``<save_params_dir>/<video_stem>/all_frame_params.npz`` before temp-file
+        cleanup, enabling downstream explainability analysis.
     """
     predictor = VideoPredictor(model_path, model_type, expose_config=expose_config)
     
@@ -692,10 +706,16 @@ def batch_predict_videos(model_path: str, video_dir: str, model_type: str = 'lst
     
     for video_file in tqdm(video_files, desc="Processing videos"):
         video_path = osp.join(video_dir, video_file)
+        video_stem = osp.splitext(video_file)[0]
+        params_path = (
+            osp.join(save_params_dir, video_stem, 'all_frame_params.npz')
+            if save_params_dir else None
+        )
         
         try:
             result = predictor.predict_from_video(
-                video_path, frame_rate, max_frames, cleanup
+                video_path, frame_rate, max_frames, cleanup,
+                save_params_path=params_path
             )
             result['video_name'] = video_file
             result['video_path'] = video_path
@@ -716,14 +736,19 @@ def batch_predict_videos(model_path: str, video_dir: str, model_type: str = 'lst
     print("BATCH PREDICTION SUMMARY")
     print("="*70)
     print(f"\nTotal videos processed: {len(results)}")
-    
+
+    if not results:
+        print("No videos were successfully processed (body detection may have failed).")
+        print("="*70)
+        return results
+
     real_count = sum(1 for r in results if r['predicted_class'] == 0)
     fake_count = sum(1 for r in results if r['predicted_class'] == 1)
     
     print(f"Predicted as Real: {real_count} ({real_count/len(results)*100:.1f}%)")
     print(f"Predicted as Fake: {fake_count} ({fake_count/len(results)*100:.1f}%)")
     
-    if true_label:
+    if true_label and len(results) > 0:
         accuracy = (correct_predictions / len(results)) * 100
         print(f"\n{'ACCURACY:':<25} {accuracy:.2f}%")
         print(f"{'Correct Predictions:':<25} {correct_predictions}/{len(results)}")
@@ -791,6 +816,13 @@ def main():
     # Output
     parser.add_argument('--save-results', type=str,
                        help='Path to save prediction results as JSON')
+    parser.add_argument('--save-params-to', type=str, default=None,
+                       help=(
+                           'Directory to save per-video all_frame_params.npz files '
+                           '(e.g. /tmp/smplx_params). Each video is saved under '
+                           '<dir>/<video_stem>/all_frame_params.npz for downstream '
+                           'explainability analysis.'
+                       ))
     
     args = parser.parse_args()
     
@@ -829,11 +861,17 @@ def main():
             print(f"\nAnalyzing video: {video_name}")
             print("This may take several minutes...")
             
+            video_stem = osp.splitext(video_name)[0]
+            single_params_path = (
+                osp.join(args.save_params_to, video_stem, 'all_frame_params.npz')
+                if args.save_params_to else None
+            )
             result = predictor.predict_from_video(
-                args.video_path, 
+                args.video_path,
                 frame_rate=args.frame_rate,
                 max_frames=args.max_frames,
-                cleanup=not args.keep_temp
+                cleanup=not args.keep_temp,
+                save_params_path=single_params_path,
             )
             print_prediction_result(result, video_name)
             
@@ -876,7 +914,8 @@ def main():
             results = batch_predict_videos(
                 args.model_path, args.video_dir, args.model_type,
                 args.expose_config, args.frame_rate, args.max_frames,
-                args.true_label, not args.keep_temp
+                args.true_label, not args.keep_temp,
+                save_params_dir=args.save_params_to,
             )
         else:
             # Batch params prediction

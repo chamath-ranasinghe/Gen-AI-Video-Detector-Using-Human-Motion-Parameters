@@ -16,7 +16,6 @@ from tqdm import tqdm
 from loguru import logger
 import torch
 import torch.utils.data as dutils
-from collections import defaultdict
 import shutil
 
 # Import necessary modules from the original code
@@ -176,18 +175,18 @@ def process_frames_with_smplx(img_paths: List[str],
     )
     
     expose_collate = functools.partial(
-        collate_batch, 
-        use_shared_memory=num_workers > 0,
+        collate_batch,
+        use_shared_memory=False,
         return_full_imgs=True
     )
-    
+
     expose_dloader = dutils.DataLoader(
         expose_dset,
         batch_size=batch_size,
         num_workers=num_workers,
         collate_fn=expose_collate,
         drop_last=False,
-        pin_memory=(num_workers > 0),
+        pin_memory=True,
     )
     
     return expose_dloader

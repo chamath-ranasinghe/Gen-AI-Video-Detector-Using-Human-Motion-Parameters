@@ -11,6 +11,8 @@ expose-3.11/
 OUTPUT_FOLDER/
 processed_videos/
 processed_test_videos/
+processed_videos_with_tracking/
+my_output/
 test_data/
 test_dataset/
 data/models/smplx/
@@ -23,6 +25,7 @@ test_parallel/
 model_architecture/
 extract_logits_motion.py
 models/
+logits_test_output/
 
 # OS
 .DS_Store

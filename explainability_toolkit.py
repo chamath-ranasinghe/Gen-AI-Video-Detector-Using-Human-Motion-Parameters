@@ -24,10 +24,11 @@ import json
 
 # Import your models
 from deepfake_detector import (
-    DeepfakeDetectorLSTM, 
+    DeepfakeDetectorLSTM,
     DeepfakeDetectorTransformer,
     VideoParameterDataset
 )
+from feature_utils import FEATURE_SCHEMA, FEATURE_DIM_MOTION
 
 
 # ============================================================================
@@ -105,16 +106,14 @@ class FeatureImportanceAnalyzer:
                     return size
                 return 0
             
-            # Build names matching extraction order in deepfake_detector.py
-            add_features_from_param(first_frame, 'camera_scale', 'camera_scale')
-            add_features_from_param(first_frame, 'camera_translation', 'camera_translation')
+            # Build names matching FEATURE_SCHEMA (camera_scale / camera_translation excluded)
             add_features_from_param(first_frame, 'body_pose', 'body_pose')
             add_features_from_param(first_frame, 'global_orient', 'global_orient')
             add_features_from_param(first_frame, 'betas', 'shape_beta')
-            add_features_from_param(first_frame, 'left_hand_pose', 'left_hand_component', max_len=15)
-            add_features_from_param(first_frame, 'right_hand_pose', 'right_hand_component', max_len=15)
+            add_features_from_param(first_frame, 'left_hand_pose', 'left_hand_component')
+            add_features_from_param(first_frame, 'right_hand_pose', 'right_hand_component')
             add_features_from_param(first_frame, 'jaw_pose', 'jaw_pose')
-            add_features_from_param(first_frame, 'expression', 'expression_component', max_len=10)
+            add_features_from_param(first_frame, 'expression', 'expression_component')
             
             self.feature_names = names
             self.feature_structure = {
@@ -139,82 +138,21 @@ class FeatureImportanceAnalyzer:
             self.feature_names = self._generate_feature_names_fallback(actual_feature_dim)
     
     def _generate_feature_names(self):
-        """Generate human-readable feature names matching the extraction order in deepfake_detector.py
-        Uses grouped naming: camera, body_pose, shape, hand_pose, expression, etc.
-        """
+        """Generate feature names derived from FEATURE_SCHEMA (camera params excluded)."""
         names = []
-        
-        # Camera parameters (4 features)
-        names.append('camera_scale')
-        names.extend(['camera_translation_x', 'camera_translation_y', 'camera_translation_z'])
-        
-        # Body pose (63 features = 21 joints × 3 rotation angles)
-        body_joints = [
-            'pelvis', 'left_hip', 'right_hip', 'spine1', 'left_knee', 'right_knee',
-            'spine2', 'left_ankle', 'right_ankle', 'spine3', 'left_foot', 'right_foot',
-            'neck', 'left_collar', 'right_collar', 'head', 'left_shoulder', 'right_shoulder',
-            'left_elbow', 'right_elbow', 'left_wrist', 'right_wrist'
-        ]
-        for joint in body_joints:
-            names.extend([f'body_pose_{joint}_rot_x', f'body_pose_{joint}_rot_y', f'body_pose_{joint}_rot_z'])
-        
-        # Global orientation (3 features)
-        names.extend(['global_orient_x', 'global_orient_y', 'global_orient_z'])
-        
-        # Shape parameters (10 beta values)
-        for i in range(10):
-            names.append(f'shape_beta_{i}')
-        
-        # Left hand pose (truncated to 15 from full 45)
-        for i in range(15):
-            names.append(f'left_hand_component_{i}')
-        
-        # Right hand pose (truncated to 15 from full 45)
-        for i in range(15):
-            names.append(f'right_hand_component_{i}')
-        
-        # Jaw pose (3 features)
-        names.extend(['jaw_pose_x', 'jaw_pose_y', 'jaw_pose_z'])
-        
-        # Expression (truncated to 10 from full 50)
-        for i in range(10):
-            names.append(f'expression_component_{i}')
-        
+        for key, size in FEATURE_SCHEMA:
+            for i in range(size):
+                names.append(f'{key}_{i}')
         return names
-    
+
     def _generate_feature_names_fallback(self, num_features):
-        """Fallback naming when we can't inspect the data directly"""
+        """Fallback naming when data cannot be inspected directly."""
         names = self._generate_feature_names()
-        
-        # Extend with contextual names if needed
         if len(names) < num_features:
             for i in range(len(names), num_features):
-                # Guess based on position ranges
-                if i < 4:
-                    name = f'camera_{i}'
-                elif i < 67:  # 4 + 63 body pose
-                    joint_idx = (i - 4) // 3
-                    component = (i - 4) % 3
-                    component_names = ['_rot_x', '_rot_y', '_rot_z']
-                    name = f'body_pose_joint_{joint_idx}{component_names[component]}'
-                elif i < 70:  # 67 + 3 global orient
-                    name = f'global_orient_{["x", "y", "z"][i-67]}'
-                elif i < 80:  # 70 + 10 betas
-                    name = f'shape_beta_{i-70}'
-                elif i < 95:  # 80 + 15 left hand
-                    name = f'left_hand_component_{i-80}'
-                elif i < 110:  # 95 + 15 right hand
-                    name = f'right_hand_component_{i-95}'
-                elif i < 113:  # 110 + 3 jaw
-                    name = f'jaw_pose_{["x", "y", "z"][i-110]}'
-                else:  # expression components
-                    name = f'expression_component_{i-113}'
-                names.append(name)
-        elif len(names) > num_features:
-            names = names[:num_features]
-        
-        return names
-    
+                names.append(f'feature_{i}')
+        return names[:num_features]
+
     def analyze_permutation_importance(self, dataset, num_samples=100):
         """
         Calculate importance by permuting features and measuring performance drop
@@ -368,24 +306,34 @@ class LSTMAttentionVisualizer:
     """
     Visualizes LSTM attention weights
     """
-    
-    def __init__(self, model, device):
+
+    def __init__(self, model, device, norm_mean=None, norm_std=None,
+                 add_derivatives: bool = False, use_motion_features: bool = False):
         self.model = model
         self.device = device
+        self.norm_mean = norm_mean
+        self.norm_std = norm_std
+        self.add_derivatives = add_derivatives
+        self.use_motion_features = use_motion_features
         self.model.eval()
-    
+
     def extract_attention(self, video_params_path):
         """
         Extract attention weights for a video
-        
+
         Args:
             video_params_path: Path to all_frame_params.npz
-        
+
         Returns:
             Dictionary with attention weights and prediction
         """
-        # Load video
-        dataset = VideoParameterDataset([video_params_path], [0], max_frames=100)
+        # Load video with the same normalization / feature mode used during training
+        dataset = VideoParameterDataset(
+            [video_params_path], [0], max_frames=100,
+            norm_mean=self.norm_mean, norm_std=self.norm_std,
+            add_derivatives=self.add_derivatives,
+            use_motion_features=self.use_motion_features,
+        )
         sample = dataset[0]
         
         num_frames = sample['num_frames']
@@ -469,21 +417,31 @@ class TransformerAttentionVisualizer:
     """
     Visualizes Transformer multi-head self-attention
     """
-    
-    def __init__(self, model, device):
+
+    def __init__(self, model, device, norm_mean=None, norm_std=None,
+                 add_derivatives: bool = False, use_motion_features: bool = False):
         self.model = model
         self.device = device
+        self.norm_mean = norm_mean
+        self.norm_std = norm_std
+        self.add_derivatives = add_derivatives
+        self.use_motion_features = use_motion_features
         self.model.eval()
-    
+
     def extract_attention(self, video_params_path):
         """
         Extract attention weights for Transformer
-        
+
         Returns:
             Dictionary with multi-head attention matrices and prediction
         """
-        # Load video
-        dataset = VideoParameterDataset([video_params_path], [0], max_frames=100)
+        # Load video with the same normalization / feature mode used during training
+        dataset = VideoParameterDataset(
+            [video_params_path], [0], max_frames=100,
+            norm_mean=self.norm_mean, norm_std=self.norm_std,
+            add_derivatives=self.add_derivatives,
+            use_motion_features=self.use_motion_features,
+        )
         sample = dataset[0]
         
         num_frames = sample['num_frames']
@@ -719,11 +677,16 @@ class SingleVideoExplainer:
     Explains why a specific video was classified as Real or Fake
     using feature ablation analysis
     """
-    
-    def __init__(self, model, device, feature_names=None):
+
+    def __init__(self, model, device, feature_names=None, norm_mean=None, norm_std=None,
+                 add_derivatives: bool = False, use_motion_features: bool = False):
         self.model = model
         self.device = device
         self.feature_names = feature_names
+        self.norm_mean = norm_mean
+        self.norm_std = norm_std
+        self.add_derivatives = add_derivatives
+        self.use_motion_features = use_motion_features
         self.model.eval()
     
     def _infer_feature_names_from_params(self, video_params_path):
@@ -760,16 +723,14 @@ class SingleVideoExplainer:
                 return True
             return False
         
-        # Build names matching extraction order in deepfake_detector.py _extract_features()
-        add_features_from_param(first_frame, 'camera_scale', 'camera_scale')
-        add_features_from_param(first_frame, 'camera_translation', 'camera_translation')
+        # Build names matching FEATURE_SCHEMA (camera_scale / camera_translation excluded)
         add_features_from_param(first_frame, 'body_pose', 'body_pose')
         add_features_from_param(first_frame, 'global_orient', 'global_orient')
         add_features_from_param(first_frame, 'betas', 'shape_beta')
-        add_features_from_param(first_frame, 'left_hand_pose', 'left_hand_component', max_len=15)
-        add_features_from_param(first_frame, 'right_hand_pose', 'right_hand_component', max_len=15)
+        add_features_from_param(first_frame, 'left_hand_pose', 'left_hand_component')
+        add_features_from_param(first_frame, 'right_hand_pose', 'right_hand_component')
         add_features_from_param(first_frame, 'jaw_pose', 'jaw_pose')
-        add_features_from_param(first_frame, 'expression', 'expression_component', max_len=10)
+        add_features_from_param(first_frame, 'expression', 'expression_component')
         
         print(f"✓ Inferred {len(names)} feature names from params file")
         
@@ -797,11 +758,16 @@ class SingleVideoExplainer:
             Dictionary with ablation results
         """
         print(f"Analyzing video: {video_params_path}")
-        
-        # Load video
-        dataset = VideoParameterDataset([video_params_path], [0], max_frames=100)
+
+        # Load video with the same normalization / feature mode used during training
+        dataset = VideoParameterDataset(
+            [video_params_path], [0], max_frames=100,
+            norm_mean=self.norm_mean, norm_std=self.norm_std,
+            add_derivatives=self.add_derivatives,
+            use_motion_features=self.use_motion_features,
+        )
         sample = dataset[0]
-        
+
         features_orig = sample['features'].unsqueeze(0).to(self.device)  # [1, seq_len, feature_dim]
         
         # Get original prediction
@@ -957,8 +923,11 @@ class SingleVideoExplainer:
                verticalalignment='top', family='monospace',
                bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.8))
         
-        plt.tight_layout()
-        plt.savefig(output_path, dpi=300, bbox_inches='tight')
+        try:
+            plt.tight_layout()
+        except Exception:
+            pass
+        plt.savefig(output_path, dpi=150)
         print(f"✓ Ablation visualization saved to {output_path}")
         plt.close()
     
@@ -1004,6 +973,483 @@ class SingleVideoExplainer:
 
 
 # ============================================================================
+# PART 4: VIDEO EVIDENCE ANALYZER
+# ============================================================================
+
+class VideoEvidenceAnalyzer:
+    """
+    Rule-based evidence analysis for a single video.
+
+    Produces three outputs from a raw ``all_frame_params.npz`` file — no
+    trained model required:
+
+      1. **Evidence lists** — "Supports Fake" and "Supports Real" bullets
+         derived from interpretable scalar metrics computed over the
+         SMPL-X frame sequence.
+
+      2. **Insufficient-evidence warnings** — quality flags that indicate
+         the prediction may be unreliable (too few frames, unstable
+         tracking, missing hand/face data, etc.).
+
+      3. **Model card** — a static plain-language summary of known
+         limitations, intended for display alongside any prediction.
+
+    Thresholds were calibrated empirically on a small sample of real and
+    fake videos from this dataset and are intentionally conservative.
+    They are exposed as class-level constants so they can be overridden
+    for a specific deployment.
+    """
+
+    # ------------------------------------------------------------------
+    # Quality / reliability thresholds
+    # ------------------------------------------------------------------
+    MIN_VALID_FRAMES: int = 15
+    """Minimum acceptable number of extracted body-pose frames."""
+
+    SHAPE_VARIANCE_WARN: float = 0.12
+    """Mean betas variance above this suggests tracking instability
+    (e.g. partial occlusion or multiple subjects)."""
+
+    ORIENT_VARIANCE_WARN: float = 0.60
+    """Global-orient temporal std above this indicates erratic camera or
+    body movement that may confuse the model."""
+
+    HAND_ZERO_RATIO_WARN: float = 0.40
+    """Fraction of frames where hand-pose parameters are near-zero
+    (considered missing) before a warning is issued."""
+
+    FACE_ZERO_RATIO_WARN: float = 0.40
+    """Fraction of frames where expression parameters are near-zero
+    before a warning is issued."""
+
+    # ------------------------------------------------------------------
+    # Signal thresholds (evidence rules)
+    # Calibrated on observed ranges:
+    #   body_motion_std  FAKE ~[0.008, 0.090]  REAL ~[0.050, 0.083]
+    #   orient_std       FAKE ~[0.008, 0.263]  REAL ~[0.071, 0.494]
+    # ------------------------------------------------------------------
+    SMOOTH_BODY_MOTION_THRESH: float = 0.025
+    """body_motion_std below this → suspiciously smooth transitions."""
+
+    NATURAL_BODY_MOTION_THRESH: float = 0.060
+    """body_motion_std above this → consistent with natural motion."""
+
+    SMOOTH_ORIENT_THRESH: float = 0.015
+    """orient_std below this → suspiciously static body orientation."""
+
+    NATURAL_ORIENT_THRESH: float = 0.150
+    """orient_std above this → natural camera / body movement variation."""
+
+    STABLE_SHAPE_THRESH: float = 0.005
+    """shape_variance below this → highly consistent body shape (supports
+    a single stable subject)."""
+
+    HIGH_EXPR_DRIFT_THRESH: float = 0.030
+    """expression_variance above this → high expression dynamics detected."""
+
+    # ------------------------------------------------------------------
+    # Model card (static, version-controlled here)
+    # ------------------------------------------------------------------
+    MODEL_CARD: dict = {
+        "model_name": "SMPL-X Temporal Deepfake Detector",
+        "approach": (
+            "Classifies videos as AI-generated or real by analysing the "
+            "temporal dynamics of SMPL-X body-model parameters (pose, "
+            "shape, expression) extracted frame-by-frame."
+        ),
+        "known_limitations": [
+            "Low-light or heavily blurred video reduces SMPL-X pose "
+            "quality and may produce unreliable predictions.",
+            "Videos with heavy occlusion (e.g. partially off-frame "
+            "subjects, crowds) cause tracking instability that can bias "
+            "the model toward 'Real'.",
+            "Multiple people in frame: the pipeline processes only the "
+            "most prominent detected person; bystanders can disrupt "
+            "tracking across frames.",
+            "Extreme or non-standard motion (professional sports, dance, "
+            "martial arts) may fall outside the training distribution "
+            "and reduce confidence.",
+            "AI-generated videos that deliberately introduce synthetic "
+            "jitter or noise to mimic natural motion may evade detection.",
+            "Confidence scores are not calibrated probabilities; treat "
+            "borderline results (45–55 % range) with extra caution.",
+        ],
+        "intended_use": (
+            "Research and educational tool for studying temporal motion "
+            "patterns in deepfake videos.  Not validated for legal, "
+            "forensic, or high-stakes deployment."
+        ),
+    }
+
+    # ------------------------------------------------------------------
+    # Severity codes for warnings
+    # ------------------------------------------------------------------
+    _SEVERITY_HIGH = "high"
+    _SEVERITY_MEDIUM = "medium"
+
+    def analyze(self, video_params_path: str) -> dict:
+        """
+        Run the full evidence analysis on one video.
+
+        Args:
+            video_params_path: Path to ``all_frame_params.npz``.
+
+        Returns:
+            A structured dict with keys:
+              ``video_path``, ``signals``, ``quality_warnings``,
+              ``evidence``, ``model_card``, ``is_reliable``.
+        """
+        data = np.load(video_params_path, allow_pickle=True)
+        params = data['params']
+
+        signals = self._compute_signals(params)
+        warnings = self._check_quality(signals)
+        evidence = self._build_evidence(signals)
+        is_reliable = not any(w['severity'] == self._SEVERITY_HIGH for w in warnings)
+
+        return {
+            'video_path': video_params_path,
+            'signals': signals,
+            'quality_warnings': warnings,
+            'evidence': evidence,
+            'model_card': self.MODEL_CARD,
+            'is_reliable': is_reliable,
+        }
+
+    # ------------------------------------------------------------------
+    # Internal: signal computation
+    # ------------------------------------------------------------------
+
+    def _compute_signals(self, params) -> dict:
+        """Compute scalar motion-quality metrics from the frame sequence."""
+        n = len(params)
+        if n == 0:
+            return {'n_valid_frames': 0}
+
+        body_poses  = np.array([p['body_pose'].flatten()       for p in params])
+        betas_all   = np.array([p['betas'].flatten()           for p in params])
+        lhand       = np.array([p['left_hand_pose'].flatten()  for p in params])
+        rhand       = np.array([p['right_hand_pose'].flatten() for p in params])
+        expression  = np.array([p['expression'].flatten()      for p in params])
+        gorient     = np.array([p['global_orient'].flatten()   for p in params])
+
+        def near_zero_ratio(arr):
+            """Fraction of frames where all values are effectively zero."""
+            return float(np.mean(np.abs(arr).mean(axis=1) < 1e-4))
+
+        if n > 1:
+            body_diffs    = np.diff(body_poses, axis=0)
+            gorient_diffs = np.diff(gorient, axis=0)
+            body_motion_std    = float(np.std(body_diffs))
+            body_motion_mean   = float(np.mean(np.abs(body_diffs)))
+            orient_std         = float(np.std(gorient_diffs))
+            orient_max_jump    = float(np.max(np.abs(gorient_diffs)))
+        else:
+            body_motion_std = body_motion_mean = orient_std = orient_max_jump = 0.0
+
+        return {
+            'n_valid_frames':        n,
+            'body_motion_std':       body_motion_std,
+            'body_motion_mean_diff': body_motion_mean,
+            'shape_variance':        float(np.var(betas_all, axis=0).mean()),
+            'lhand_zero_ratio':      near_zero_ratio(lhand),
+            'rhand_zero_ratio':      near_zero_ratio(rhand),
+            'expr_zero_ratio':       near_zero_ratio(expression),
+            'expr_variance':         float(np.var(expression, axis=0).mean()),
+            'orient_std':            orient_std,
+            'orient_max_jump':       orient_max_jump,
+        }
+
+    # ------------------------------------------------------------------
+    # Internal: quality warnings
+    # ------------------------------------------------------------------
+
+    def _check_quality(self, signals: dict) -> list:
+        """Return a list of quality-warning dicts for the given signals."""
+        warnings = []
+
+        def warn(code, message, severity, value=None):
+            w = {'code': code, 'message': message, 'severity': severity}
+            if value is not None:
+                w['value'] = value
+            warnings.append(w)
+
+        n = signals.get('n_valid_frames', 0)
+
+        if n < self.MIN_VALID_FRAMES:
+            warn(
+                'LOW_FRAME_COUNT',
+                'Too few valid body-pose frames detected (%d < %d required). '
+                'The prediction may be unreliable.' % (n, self.MIN_VALID_FRAMES),
+                self._SEVERITY_HIGH,
+                value=n,
+            )
+
+        if signals.get('shape_variance', 0) > self.SHAPE_VARIANCE_WARN:
+            warn(
+                'UNSTABLE_BODY_SHAPE',
+                'Body shape parameters vary significantly across frames '
+                '(variance %.4f). This may indicate partial occlusion, '
+                'tracking failures, or multiple subjects in frame.'
+                % signals['shape_variance'],
+                self._SEVERITY_HIGH,
+                value=signals['shape_variance'],
+            )
+
+        if signals.get('lhand_zero_ratio', 0) > self.HAND_ZERO_RATIO_WARN or \
+                signals.get('rhand_zero_ratio', 0) > self.HAND_ZERO_RATIO_WARN:
+            worst = max(signals.get('lhand_zero_ratio', 0),
+                        signals.get('rhand_zero_ratio', 0))
+            warn(
+                'MISSING_HAND_DATA',
+                'Hand pose parameters are absent or zeroed in %.0f%% of '
+                'frames. Hand-dynamics signals will be weak.' % (worst * 100),
+                self._SEVERITY_MEDIUM,
+                value=worst,
+            )
+
+        if signals.get('expr_zero_ratio', 0) > self.FACE_ZERO_RATIO_WARN:
+            warn(
+                'MISSING_FACE_DATA',
+                'Facial expression parameters are absent or zeroed in '
+                '%.0f%% of frames.' % (signals['expr_zero_ratio'] * 100),
+                self._SEVERITY_MEDIUM,
+                value=signals['expr_zero_ratio'],
+            )
+
+        if signals.get('orient_std', 0) > self.ORIENT_VARIANCE_WARN:
+            warn(
+                'HIGH_ORIENTATION_VARIANCE',
+                'Body orientation changes are unusually large across frames '
+                '(std %.3f). Heavy camera shake, occlusion, or extreme '
+                'movement may reduce model reliability.' % signals['orient_std'],
+                self._SEVERITY_MEDIUM,
+                value=signals['orient_std'],
+            )
+
+        return warnings
+
+    # ------------------------------------------------------------------
+    # Internal: evidence list builder
+    # ------------------------------------------------------------------
+
+    def _build_evidence(self, signals: dict) -> dict:
+        """
+        Produce Supports-Fake and Supports-Real bullet lists.
+
+        Each bullet is a dict with keys:
+          ``signal``      — internal signal identifier
+          ``description`` — human-readable explanation
+          ``value``       — the measured numeric value
+        """
+        supports_fake = []
+        supports_real = []
+
+        def add_fake(signal, description, value):
+            supports_fake.append(
+                {'signal': signal, 'description': description, 'value': value}
+            )
+
+        def add_real(signal, description, value):
+            supports_real.append(
+                {'signal': signal, 'description': description, 'value': value}
+            )
+
+        bms = signals.get('body_motion_std', None)
+        if bms is not None:
+            if bms < self.SMOOTH_BODY_MOTION_THRESH:
+                add_fake(
+                    'motion_smoothness',
+                    'Unusually smooth body-pose transitions (std %.4f). '
+                    'AI-generated motion is often over-smoothed relative '
+                    'to real camera footage.' % bms,
+                    bms,
+                )
+            elif bms > self.NATURAL_BODY_MOTION_THRESH:
+                add_real(
+                    'motion_dynamics',
+                    'Body-pose temporal variation (std %.4f) is consistent '
+                    'with natural human movement dynamics.' % bms,
+                    bms,
+                )
+
+        os_ = signals.get('orient_std', None)
+        if os_ is not None:
+            if os_ < self.SMOOTH_ORIENT_THRESH:
+                add_fake(
+                    'orientation_stability',
+                    'Body/head orientation is suspiciously static across '
+                    'frames (std %.4f). Real recordings typically show '
+                    'natural orientation drift.' % os_,
+                    os_,
+                )
+            elif os_ > self.NATURAL_ORIENT_THRESH:
+                add_real(
+                    'orientation_dynamics',
+                    'Body orientation shows natural variation consistent '
+                    'with real camera and subject movement (std %.4f).' % os_,
+                    os_,
+                )
+
+        sv = signals.get('shape_variance', None)
+        if sv is not None and sv < self.STABLE_SHAPE_THRESH:
+            add_real(
+                'shape_consistency',
+                'Body shape parameters are highly consistent across frames '
+                '(variance %.5f), indicating stable single-subject '
+                'tracking.' % sv,
+                sv,
+            )
+
+        ev = signals.get('expr_variance', None)
+        if ev is not None and ev > self.HIGH_EXPR_DRIFT_THRESH:
+            add_fake(
+                'expression_drift',
+                'Facial expression coefficients show high temporal drift '
+                '(variance %.4f), which can indicate unstable synthetic '
+                'face generation.' % ev,
+                ev,
+            )
+
+        return {
+            'supports_fake': supports_fake,
+            'supports_real': supports_real,
+        }
+
+    # ------------------------------------------------------------------
+    # Output helpers
+    # ------------------------------------------------------------------
+
+    def print_report(self, result: dict) -> None:
+        """Print a human-readable evidence report to stdout."""
+        sep = '=' * 70
+
+        print('\n' + sep)
+        print('VIDEO EVIDENCE ANALYSIS')
+        print(sep)
+        print('Video: %s' % result['video_path'])
+        print('Valid frames extracted: %d' % result['signals'].get('n_valid_frames', 0))
+        print('Analysis reliable: %s' % ('YES' if result['is_reliable'] else 'NO'))
+
+        warnings = result['quality_warnings']
+        if warnings:
+            print('\n--- QUALITY WARNINGS ---')
+            for w in warnings:
+                tag = '[%s]' % w['severity'].upper()
+                print('  %s %s' % (tag, w['message']))
+        else:
+            print('\nNo quality issues detected.')
+
+        ev = result['evidence']
+
+        print('\n--- SUPPORTS FAKE ---')
+        if ev['supports_fake']:
+            for b in ev['supports_fake']:
+                print('  • %s' % b['description'])
+        else:
+            print('  (no signals above threshold)')
+
+        print('\n--- SUPPORTS REAL ---')
+        if ev['supports_real']:
+            for b in ev['supports_real']:
+                print('  • %s' % b['description'])
+        else:
+            print('  (no signals above threshold)')
+
+        mc = result['model_card']
+        print('\n--- MODEL CARD ---')
+        print('Model: %s' % mc['model_name'])
+        print('Known limitations:')
+        for lim in mc['known_limitations']:
+            print('  • %s' % lim)
+        print(sep + '\n')
+
+    def save_report(self, result: dict, output_dir: str) -> None:
+        """
+        Save the analysis to two files:
+          - ``evidence_report.txt``  — human-readable text
+          - ``evidence_report.json`` — machine-readable JSON
+
+        Args:
+            result:     Return value of :meth:`analyze`.
+            output_dir: Directory where files will be written.
+        """
+        os.makedirs(output_dir, exist_ok=True)
+
+        # --- JSON ---
+        json_path = osp.join(output_dir, 'evidence_report.json')
+        with open(json_path, 'w', encoding='utf-8') as fh:
+            json.dump(result, fh, indent=2, default=_json_serializable)
+        print('[OK] Evidence report (JSON) saved to %s' % json_path)
+
+        # --- Text ---
+        txt_path = osp.join(output_dir, 'evidence_report.txt')
+        with open(txt_path, 'w', encoding='utf-8') as fh:
+            sep = '=' * 70
+            fh.write(sep + '\n')
+            fh.write('VIDEO EVIDENCE ANALYSIS\n')
+            fh.write(sep + '\n')
+            fh.write('Video:           %s\n' % result['video_path'])
+            fh.write('Valid frames:    %d\n' % result['signals'].get('n_valid_frames', 0))
+            fh.write('Reliable:        %s\n' % ('YES' if result['is_reliable'] else 'NO'))
+
+            fh.write('\nRAW SIGNALS\n')
+            fh.write('-' * 40 + '\n')
+            for k, v in result['signals'].items():
+                fh.write('  %-30s %s\n' % (k + ':', v))
+
+            warnings = result['quality_warnings']
+            fh.write('\nQUALITY WARNINGS (%d)\n' % len(warnings))
+            fh.write('-' * 40 + '\n')
+            if warnings:
+                for w in warnings:
+                    fh.write('  [%s] %s\n' % (w['severity'].upper(), w['message']))
+            else:
+                fh.write('  None\n')
+
+            ev = result['evidence']
+            fh.write('\nSUPPORTS FAKE (%d signal(s))\n' % len(ev['supports_fake']))
+            fh.write('-' * 40 + '\n')
+            if ev['supports_fake']:
+                for b in ev['supports_fake']:
+                    fh.write('  • [%s] %s\n' % (b['signal'], b['description']))
+            else:
+                fh.write('  (none above threshold)\n')
+
+            fh.write('\nSUPPORTS REAL (%d signal(s))\n' % len(ev['supports_real']))
+            fh.write('-' * 40 + '\n')
+            if ev['supports_real']:
+                for b in ev['supports_real']:
+                    fh.write('  • [%s] %s\n' % (b['signal'], b['description']))
+            else:
+                fh.write('  (none above threshold)\n')
+
+            mc = result['model_card']
+            fh.write('\nMODEL CARD\n')
+            fh.write('-' * 40 + '\n')
+            fh.write('Model:    %s\n' % mc['model_name'])
+            fh.write('Approach: %s\n\n' % mc['approach'])
+            fh.write('Known limitations:\n')
+            for lim in mc['known_limitations']:
+                fh.write('  • %s\n' % lim)
+            fh.write('\nIntended use:\n  %s\n' % mc['intended_use'])
+            fh.write(sep + '\n')
+
+        print('[OK] Evidence report (text) saved to %s' % txt_path)
+
+
+def _json_serializable(obj):
+    """JSON serialiser for numpy scalar types."""
+    if isinstance(obj, (np.integer,)):
+        return int(obj)
+    if isinstance(obj, (np.floating,)):
+        return float(obj)
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    raise TypeError('Object of type %s is not JSON serializable' % type(obj))
+
+
+# ============================================================================
 # MAIN CLI
 # ============================================================================
 
@@ -1021,7 +1467,8 @@ def main():
     
     # Task selection
     parser.add_argument('--task', type=str, required=True,
-                       choices=['feature-importance', 'attention', 'ablation', 'both'],
+                       choices=['feature-importance', 'attention', 'ablation', 'both',
+                                'evidence'],
                        help='Which analysis to run')
     
     # Data inputs
@@ -1050,7 +1497,7 @@ def main():
     print(f"Loading {args.model_type.upper()} model...")
     checkpoint = torch.load(args.model_path, map_location=device)
     config = checkpoint['model_config']
-    
+
     if args.model_type == 'lstm':
         model = DeepfakeDetectorLSTM(
             config['input_dim'],
@@ -1065,11 +1512,26 @@ def main():
             num_layers=config['num_layers'],
             dropout=config['dropout']
         )
-    
+
     model.load_state_dict(checkpoint['model_state_dict'])
     model = model.to(device)
     model.eval()
     print("✓ Model loaded successfully")
+
+    # Extract normalization stats and feature-mode flags saved during training
+    if 'norm_stats' in checkpoint:
+        norm_mean = np.array(checkpoint['norm_stats']['mean'], dtype=np.float32)
+        norm_std  = np.array(checkpoint['norm_stats']['std'],  dtype=np.float32)
+        print("✓ Normalization stats loaded from checkpoint")
+    else:
+        norm_mean = None
+        norm_std  = None
+        print("Warning: norm_stats not found in checkpoint — features will not be normalized")
+
+    add_derivatives    = bool(checkpoint.get('add_derivatives',    False))
+    use_motion_features = bool(checkpoint.get('use_motion_features', False))
+    feat_mode = ("motion" if use_motion_features else "derivatives" if add_derivatives else "absolute")
+    print(f"Feature mode: {feat_mode}")
     
     # Run requested analyses
     if args.task in ['feature-importance', 'both']:
@@ -1096,8 +1558,13 @@ def main():
                     param_files.append(param_file)
                     labels.append(label)
         
-        dataset = VideoParameterDataset(param_files, labels, max_frames=100)
-        
+        dataset = VideoParameterDataset(
+            param_files, labels, max_frames=100,
+            norm_mean=norm_mean, norm_std=norm_std,
+            add_derivatives=add_derivatives,
+            use_motion_features=use_motion_features,
+        )
+
         # Analyze
         analyzer = FeatureImportanceAnalyzer(model, device, args.model_type)
         results = analyzer.analyze_permutation_importance(dataset, args.num_samples)
@@ -1130,7 +1597,12 @@ def main():
         print("="*70)
         
         if args.model_type == 'lstm':
-            visualizer = LSTMAttentionVisualizer(model, device)
+            visualizer = LSTMAttentionVisualizer(
+                model, device,
+                norm_mean=norm_mean, norm_std=norm_std,
+                add_derivatives=add_derivatives,
+                use_motion_features=use_motion_features,
+            )
             result = visualizer.visualize(
                 args.video_params,
                 output_path=osp.join(args.output_dir, 'lstm_attention.png')
@@ -1143,7 +1615,12 @@ def main():
             print(f"Prob(Fake): {result['prob_fake']*100:.1f}%")
             
         else:
-            visualizer = TransformerAttentionVisualizer(model, device)
+            visualizer = TransformerAttentionVisualizer(
+                model, device,
+                norm_mean=norm_mean, norm_std=norm_std,
+                add_derivatives=add_derivatives,
+                use_motion_features=use_motion_features,
+            )
             result = visualizer.visualize_all(
                 args.video_params,
                 output_dir=osp.join(args.output_dir, 'transformer_attention')
@@ -1165,7 +1642,12 @@ def main():
         print("="*70)
         
         # Run ablation (feature names are inferred directly from the video params file)
-        explainer = SingleVideoExplainer(model, device)
+        explainer = SingleVideoExplainer(
+            model, device,
+            norm_mean=norm_mean, norm_std=norm_std,
+            add_derivatives=add_derivatives,
+            use_motion_features=use_motion_features,
+        )
         result = explainer.ablate_features(args.video_params, top_k=20)
         
         # Visualize
@@ -1185,7 +1667,21 @@ def main():
         print("-" * 60)
         for i, res in enumerate(result['ablation_results'][:10]):
             print(f"{i+1:2d}. {res['feature_name']:40s} Drop: {res['conf_drop']:8.6f}")
-    
+
+    if args.task == 'evidence':
+        if not args.video_params:
+            print("Error: --video-params required for evidence analysis")
+            return
+
+        print("\n" + "="*70)
+        print("VIDEO EVIDENCE ANALYSIS")
+        print("="*70)
+
+        analyzer = VideoEvidenceAnalyzer()
+        result = analyzer.analyze(args.video_params)
+        analyzer.print_report(result)
+        analyzer.save_report(result, args.output_dir)
+
     print("\n" + "="*70)
     print(f"✓ All results saved to {args.output_dir}")
     print("="*70)
